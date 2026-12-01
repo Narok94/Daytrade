@@ -1,8 +1,10 @@
 {
-  "rewrites": [
-    {
-      "source": "/(.*)",
-      "destination": "/index.html"
-    }
+  "framework": "vite",
+  "outputDirectory": "dist",
+  "git": { "deploymentEnabled": { "main": false } },
+  "routes": [
+    { "handle": "filesystem" },
+    { "src": "/api/?(.*)", "dest": "/api/index?daytradeRoute=$1" },
+    { "src": "/(?!assets/).*", "dest": "/index.html" }
   ]
 }

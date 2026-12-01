@@ -1,88 +1,59 @@
 import React, { useState, useCallback, useEffect } from 'react';
 import App from './App';
 import Login from './components/Login';
-import { User } from './types';
+import toast from 'react-hot-toast';
+import type { User } from './types';
+import { postAPI } from './services/clientAPI';
 
 const Auth: React.FC = () => {
-    const [currentUser, setCurrentUser] = useState<User | null>(() => {
-        try {
-            // Check sessionStorage first (current tab session)
-            let savedUserJSON = sessionStorage.getItem('currentUser');
-            
-            // If not in sessionStorage, check localStorage (persistent session)
-            if (!savedUserJSON) {
-                savedUserJSON = localStorage.getItem('currentUser');
-            }
-
-            if (!savedUserJSON) return null;
-
-            const savedUser = JSON.parse(savedUserJSON);
-
-            // FIX: Validate the user object.
-            if (savedUser && (typeof savedUser.id !== 'number' || !Number.isInteger(savedUser.id))) {
-                console.warn('Corrupt user session found. Clearing session to force re-authentication.');
-                sessionStorage.removeItem('currentUser');
-                localStorage.removeItem('currentUser');
-                return null; 
-            }
-            
-            return savedUser;
-        } catch (error) {
-            console.error("Failed to parse user from storage. Clearing...", error);
-            sessionStorage.removeItem('currentUser');
-            localStorage.removeItem('currentUser');
-            return null;
-        }
-    });
+    const [currentUser, setCurrentUser] = useState<User | null>(null);
+    const [loading, setLoading] = useState(true);
     const [authError, setAuthError] = useState('');
 
-    const handleLogin = useCallback(async (username: string, password: string, rememberMe: boolean = false): Promise<boolean> => {
+    useEffect(() => {
+        const controller = new AbortController();
+        fetch('/api/session', { signal: controller.signal }).then(async response => {
+            if (response.ok) setCurrentUser(await response.json());
+            else if (response.status !== 401) throw new Error('Sessão indisponível');
+        }).catch(() => {
+            if (!controller.signal.aborted) setAuthError('Servidor de autenticação indisponível.');
+        }).finally(() => {
+            if (!controller.signal.aborted) setLoading(false);
+        });
+        return () => controller.abort();
+    }, []);
+
+    const handleLogin = useCallback(async (username: string, password: string, rememberMe = false) => {
         setAuthError('');
         try {
-            const cleanUsername = username.toLowerCase().trim();
-            // LOGIN FIXO: admin / admin
-            if (cleanUsername === 'admin' && password === 'admin') {
-                const user: User = {
-                    id: 1,
-                    username: 'admin',
-                    isAdmin: true,
-                    isPaused: false
-                };
-                setCurrentUser(user);
-                
-                sessionStorage.setItem('currentUser', JSON.stringify(user));
-                if (rememberMe) {
-                    localStorage.setItem('currentUser', JSON.stringify(user));
-                } else {
-                    localStorage.removeItem('currentUser');
-                }
-                return true;
-            } else {
-                setAuthError('Usuário ou senha inválidos.');
-                return false;
-            }
+            const response = await postAPI('login', { username, password, rememberMe });
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.error);
+            setCurrentUser(data);
+            return true;
         } catch (error) {
-            console.error(error);
-            setAuthError('Erro ao tentar logar.');
+            setAuthError(error instanceof Error && error.message ? error.message : 'Erro ao tentar logar.');
             return false;
         }
     }, []);
 
-    const handleRegister = useCallback(async (username: string, password: string, keyword: string) => {
-        setAuthError('Registro desativado. Use admin/admin para acessar.');
+    const handleRegister = useCallback(async () => {
+        setAuthError('Registro desativado. Use a conta configurada no servidor.');
     }, []);
 
-    const handleLogout = useCallback(() => {
-        setCurrentUser(null);
-        sessionStorage.removeItem('currentUser');
-        localStorage.removeItem('currentUser');
+    const handleLogout = useCallback(async () => {
+        try {
+            const response = await postAPI('logout');
+            if (!response.ok) throw new Error('Logout indisponível');
+            setCurrentUser(null);
+        } catch {
+            toast.error('Não foi possível encerrar a sessão.');
+        }
     }, []);
 
-    if (!currentUser) {
-        return <Login onLogin={handleLogin} onRegister={handleRegister} error={authError} setError={setAuthError} />;
-    }
-
-    return <App user={currentUser} onLogout={handleLogout} />;
-}
+    if (loading) return <div className="h-screen flex items-center justify-center bg-charcoal"><div className="w-10 h-10 border-4 border-electric border-t-transparent rounded-full animate-spin" /></div>;
+    if (!currentUser) return <Login onLogin={handleLogin} onRegister={handleRegister} error={authError} setError={setAuthError} />;
+    return <App key={currentUser.id} user={currentUser} onLogout={handleLogout} />;
+};
 
 export default Auth;

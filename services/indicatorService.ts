@@ -60,8 +60,11 @@ export const calculateBollingerBands = (data: Candle[], period = 20, stdDevMulti
 
 
 export const calculateRSI = (data: Candle[], period = 14) => {
-    let gains: number[] = [];
-    let losses: number[] = [];
+    if (!Number.isInteger(period) || period < 1 || data.length <= period) {
+        return data.map(candle => ({ ...candle, rsi: null }));
+    }
+    const gains: number[] = [];
+    const losses: number[] = [];
 
     for (let i = 1; i < data.length; i++) {
         const diff = data[i].close - data[i - 1].close;
@@ -72,18 +75,18 @@ export const calculateRSI = (data: Candle[], period = 14) => {
     let avgGain = gains.slice(0, period).reduce((a, b) => a + b, 0) / period;
     let avgLoss = losses.slice(0, period).reduce((a, b) => a + b, 0) / period;
 
-    const rsiValues: (number | null)[] = [null]; // RSI starts from the second data point
-    for(let i=0; i<period-1; i++) rsiValues.push(null);
-
-
-    let rs = avgGain / avgLoss;
-    rsiValues.push(100 - (100 / (1 + rs)));
+    const rsiValues: (number | null)[] = Array(period).fill(null);
+    const rsi = () => {
+        if (!Number.isFinite(avgGain) || !Number.isFinite(avgLoss)) return null;
+        if (avgLoss === 0) return avgGain === 0 ? 50 : 100;
+        return 100 - (100 / (1 + avgGain / avgLoss));
+    };
+    rsiValues.push(rsi());
 
     for (let i = period; i < gains.length; i++) {
         avgGain = (avgGain * (period - 1) + gains[i]) / period;
         avgLoss = (avgLoss * (period - 1) + losses[i]) / period;
-        rs = avgGain / avgLoss;
-        rsiValues.push(100 - (100 / (1 + rs)));
+        rsiValues.push(rsi());
     }
 
     return data.map((d, i) => ({ ...d, rsi: rsiValues[i] ?? null }));

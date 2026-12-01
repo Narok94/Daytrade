@@ -1,39 +1,42 @@
 # Controle de Performance Daytrade
 
-Uma ferramenta profissional para organizar e controlar seus ganhos no day trading. Ela busca automaticamente a cotação do dólar e permite que você registre seus ganhos e perdas diárias para visualizar sua performance ao longo do tempo.
+Registro de operações, movimentações, saldos e metas por corretora. A planilha tem visualizações diária e mensal e exibe a conversão indicativa dos saldos em USD pela última cotação de venda do Banco Central (SGS 1). A cotação tem cache de uma hora no servidor. Em caso de indisponibilidade, a tela indica a última cotação disponível em cache ou informa a falha.
 
-## Como Executar Localmente
+## Executar localmente
 
-Este projeto foi criado com Vite e React. Para executá-lo em sua máquina, siga os passos abaixo:
+Use Node.js 22.18+ na linha 22 ou Node.js 24+.
 
-### Pré-requisitos
+```sh
+git clone https://github.com/Narok94/Daytrade.git
+cd Daytrade
+npm ci
+cp .env.example .env
+```
 
--   [Node.js](https://nodejs.org/) (versão 18 ou superior recomendada)
--   [npm](https://www.npmjs.com/) (geralmente vem com o Node.js)
+Preencha `DAYTRADE_ADMIN_PASSWORD` com uma senha de pelo menos 12 caracteres para a conta `admin`. Gere um valor aleatório para `DAYTRADE_SESSION_SECRET` com `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`. Adicione `GEMINI_API_KEY` para usar a análise de imagens. Se uma chave foi distribuída em uma build anterior, revogue-a e configure a nova no servidor.
 
-### Passos
+```sh
+npm run dev
+```
 
-1.  **Clone o repositório:**
-    ```bash
-    # Substitua com a URL do seu repositório
-    git clone https://github.com/SEU-USUARIO/SEU-REPOSITORIO.git
-    cd SEU-REPOSITORIO
-    ```
+Abra `http://localhost:3000`. O Express serve a API e integra o Vite no desenvolvimento. Para testar a build com a mesma API, execute `npm run build` e `npm start`. `npm run preview` também inicia o Express. Use `PORT` e `HOST` para ajustar a escuta. Atrás de um proxy HTTPS fora da Vercel, defina `DAYTRADE_SECURE_COOKIES=true`.
 
-2.  **Instale as dependências:**
-    ```bash
-    npm install
-    ```
+## Dados e consumo
 
-3.  **Inicie o servidor de desenvolvimento:**
-    ```bash
-    npm run dev
-    ```
+- O diário permanece no armazenamento do navegador, separado por conta e origem. Para acessar o histórico existente, use a mesma origem e o mesmo perfil do navegador. A conta `admin` mantém o identificador antigo. O histórico legado e a lixeira são lidos automaticamente. Restaurar mescla os registros pelo identificador e recalcula os saldos.
+- A planilha usa os lançamentos do diário. O saldo inclui depósitos e saques na data selecionada e o resultado operacional usa apenas as operações. O lote registra a mesma entrada e payout em cada operação e respeita os limites diários da corretora.
+- A API exige sessão em cookie e recebe imagens JPEG de até 1 MB. Cada chamada ao Gemini, inclusive a tentativa de contingência, conta nos limites de 5 por minuto e 50 por dia. A autenticação limita tentativas a 30 por 15 minutos. Um único processo Express pode usar o contador em memória. Na Vercel e em instalações distribuídas, configure `UPSTASH_REDIS_REST_URL` e `UPSTASH_REDIS_REST_TOKEN` para compartilhar os contadores.
 
-4.  Abra seu navegador e acesse `http://localhost:5173` (ou o endereço que aparecer no seu terminal).
+O deploy automático da branch `main` está desabilitado na configuração da Vercel.
 
-## Scripts Disponíveis
+## Verificação
 
--   `npm run dev`: Inicia o servidor de desenvolvimento com hot-reload.
--   `npm run build`: Compila a aplicação para produção na pasta `dist`.
--   `npm run preview`: Inicia um servidor local para visualizar a build de produção.
+```sh
+npm run typecheck
+npm run build
+npm audit --omit=dev
+```
+
+Com o servidor local aberto, `GET /api/health` responde com JSON. As rotas da API e a navegação da SPA também podem ser verificadas com a build servida pelo Express.
+
+[Fonte da cotação USD/BRL](https://dadosabertos.bcb.gov.br/dataset/1-taxa-de-cambio---livre---dolar-americano-venda---diario)

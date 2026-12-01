@@ -1,8 +1,10 @@
 
-import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
-import { GoogleGenAI, Type } from "@google/genai";
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Brokerage, DailyRecord, TransactionRecord, AppRecord, Trade, User, Goal, AIAnalysisResult } from './types';
-import { useDebouncedCallback } from './hooks/useDebouncedCallback';
+import { JournalError, useJournal } from './hooks/useJournal';
+import { balanceThrough, compareRecords, recalibrateHistory, recordBalance, recordDate, roundMoney, tradeProfit } from './services/ledger';
+import { postAPI } from './services/clientAPI';
+import { fetchUSDBRLRate } from './services/currencyService';
 import { 
     SettingsIcon, 
     LogoutIcon, LayoutGridIcon, PieChartIcon, 
@@ -25,26 +27,19 @@ import toast, { Toaster } from 'react-hot-toast';
 // --- Helper Functions ---
 const formatMoney = (val: number) => val.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
-const compressImage = (dataUrl: string, maxWidth = 1200): Promise<string> => {
-    return new Promise((resolve) => {
-        const img = new Image();
-        img.src = dataUrl;
-        img.onload = () => {
-            const canvas = document.createElement('canvas');
-            let width = img.width;
-            let height = img.height;
-            if (width > maxWidth) {
-                height = (maxWidth / width) * height;
-                width = maxWidth;
-            }
-            canvas.width = width;
-            canvas.height = height;
-            const ctx = canvas.getContext('2d');
-            ctx?.drawImage(img, 0, 0, width, height);
-            resolve(canvas.toDataURL('image/jpeg', 0.8));
-        };
-    });
-};
+const compressImage = (dataUrl: string): Promise<string> => new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => {
+        const scale = Math.min(1, 1000 / Math.max(image.naturalWidth, image.naturalHeight));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+        canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+        canvas.getContext('2d')?.drawImage(image, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL('image/jpeg', 0.8).split(',')[1]);
+    };
+    image.onerror = () => reject(new Error('Não foi possível ler a imagem.'));
+    image.src = dataUrl;
+});
 
 const getLocalDateString = (date: Date = new Date()) => {
     const year = date.getFullYear();
@@ -59,31 +54,14 @@ const getLocalMonthString = (date: Date = new Date()) => {
     return `${year}-${month}`;
 };
 
-async function withRetry<T>(fn: () => Promise<T>, maxRetries = 5, initialDelay = 2000, onRetry?: (attempt: number) => void): Promise<T> {
-    let lastError: any;
-    for (let i = 0; i < maxRetries; i++) {
-        try {
-            return await fn();
-        } catch (err: any) {
-            lastError = err;
-            const isRetryable = 
-                err.message?.includes('503') || 
-                err.message?.includes('429') || 
-                err.message?.toLowerCase().includes('high demand') ||
-                err.message?.toLowerCase().includes('unavailable') ||
-                err.message?.toLowerCase().includes('overloaded');
-            
-            if (!isRetryable || i === maxRetries - 1) throw err;
-            
-            if (onRetry) onRetry(i + 1);
-            
-            const delay = initialDelay * Math.pow(2, i);
-            console.log(`Erro de demanda (503/429). Tentativa ${i + 1}/${maxRetries}. Retentando em ${delay}ms...`);
-            await new Promise(resolve => setTimeout(resolve, delay));
-        }
+const readPreference = (key: string, fallback: boolean) => {
+    try {
+        const value = localStorage.getItem(key);
+        return value === 'true' ? true : value === 'false' ? false : fallback;
+    } catch {
+        return fallback;
     }
-    throw lastError;
-}
+};
 
 const useThemeClasses = (isDarkMode: boolean) => {
     return useMemo(() => ({
@@ -104,10 +82,6 @@ const useThemeClasses = (isDarkMode: boolean) => {
 };
 
 // --- Components ---
-const Skeleton: React.FC<{ className?: string }> = ({ className }) => (
-    <div className={`animate-pulse bg-white/5 rounded-xl ${className}`} />
-);
-
 const GlassCard: React.FC<{ children: React.ReactNode; className?: string; theme: any }> = ({ children, className = '', theme }) => (
     <div className={`p-6 lg:p-8 rounded-2xl border border-white/10 backdrop-blur-xl ${theme.card} ${className}`}>
         {children}
@@ -188,144 +162,52 @@ const AIAnalysisPanel: React.FC<any> = ({ theme, isDarkMode, records, selectedDa
         }
     };
 
+    const analysisInProgress = useRef(false);
+    const [countdown, setCountdown] = useState<number | null>(null);
+
     const runAIAnalysis = async () => {
-        if (!selectedImage) return;
+        if (!selectedImage || analysisInProgress.current) return;
+        analysisInProgress.current = true;
         setIsAnalyzing(true);
         setError(null);
         setShowDetailed(false);
-        
-        const simulateProgress = async () => {
-            setProgress(p => ({ ...p, upload: 100 }));
-            await new Promise(r => setTimeout(r, 800));
-            setProgress(p => ({ ...p, data: 65 }));
-            await new Promise(r => setTimeout(r, 1200));
-            setProgress(p => ({ ...p, data: 100 }));
-            await new Promise(r => setTimeout(r, 500));
-            setProgress(p => ({ ...p, patterns: 45 }));
-            await new Promise(r => setTimeout(r, 1000));
-            setProgress(p => ({ ...p, patterns: 100 }));
-            await new Promise(r => setTimeout(r, 500));
-            setProgress(p => ({ ...p, result: 80 }));
-        };
-        
-        simulateProgress();
-
+        setProgress({ upload: 0, data: 0, patterns: 0, result: 0 });
+        const progressTimers = [
+            window.setTimeout(() => setProgress({ upload: 100, data: 65, patterns: 0, result: 0 }), 800),
+            window.setTimeout(() => setProgress({ upload: 100, data: 100, patterns: 45, result: 0 }), 2000),
+            window.setTimeout(() => setProgress({ upload: 100, data: 100, patterns: 100, result: 80 }), 3500)
+        ];
         try {
-            const apiKey = process.env.GEMINI_API_KEY || process.env.API_KEY || (import.meta as any).env?.VITE_GEMINI_API_KEY;
-            if (!apiKey) throw new Error("Chave de API não encontrada.");
-
-            const ai = new GoogleGenAI({ apiKey });
-            const compressed = await compressImage(selectedImage, 1000);
-            const base64Data = compressed.split(',')[1];
-            
-            const now = new Date();
-            const timeString = now.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
-
-            const prompt = `HORÁRIO ATUAL: ${timeString}. 
-            VOCÊ É UM ROBÔ AGRESSIVO DE SINAIS (M1).
-            Sua tarefa é encontrar uma entrada de COMPRA (CALL) ou VENDA (PUT) AGORA.
-            
-            Analise o gráfico:
-            1. TENDÊNCIA: Identifique a direção imediata.
-            2. VELAS: Procure por força (velas grandes) ou exaustão (pavios longos).
-            3. SUPORTE/RESISTÊNCIA: Onde o preço vai bater e voltar ou romper?
-
-            REGRA DE OURO: Você DEVE fornecer um sinal de CALL ou PUT. 
-            Não hesite. Se houver o mínimo de tendência ou padrão, escolha CALL ou PUT.
-
-            Retorne um JSON com:
-            1. asset: Par de moedas.
-            2. recommendation: CALL ou PUT.
-            3. confidence: 0-100.
-            4. reasoning: Justificativa técnica rápida.
-            5. expiration: M1.
-            6. trend: ALTA ou BAIXA.
-            7. precision: ALTA ou MEDIA.
-            8. volume: ALTO ou MEDIO.
-            9. timeframe: M1.
-            10. candleRemainingSeconds: Segundos para fechar a vela atual.`;
-
-            const config = {
-                systemInstruction: "Você é um especialista em escalpamento agressivo em M1. Sua função é dar sinais constantes de CALL ou PUT. Não tenha medo de errar, foque em encontrar a direção provável da próxima vela. Se o gráfico tem uma leve inclinação para cima, dê CALL. Se tem uma leve inclinação para baixo, dê PUT. NUNCA recomende aguardar. Retorne APENAS JSON.",
-                temperature: 0.8,
-                responseMimeType: "application/json",
-                responseSchema: {
-                    type: Type.OBJECT,
-                    properties: {
-                        asset: { type: Type.STRING },
-                        recommendation: { type: Type.STRING, enum: ['CALL', 'PUT'] },
-                        confidence: { type: Type.NUMBER },
-                        reasoning: { type: Type.STRING },
-                        expiration: { type: Type.STRING },
-                        trend: { type: Type.STRING, enum: ['ALTA', 'BAIXA'] },
-                        precision: { type: Type.STRING },
-                        volume: { type: Type.STRING },
-                        timeframe: { type: Type.STRING },
-                        candleRemainingSeconds: { type: Type.NUMBER }
-                    },
-                    required: ['asset', 'recommendation', 'confidence', 'reasoning', 'expiration', 'trend', 'precision', 'volume', 'timeframe', 'candleRemainingSeconds']
-                }
-            };
-
-            let response;
-            try {
-                response = await withRetry(() => ai.models.generateContent({
-                    model: 'gemini-3-flash-preview',
-                    contents: { parts: [{ inlineData: { mimeType: 'image/jpeg', data: base64Data } }, { text: prompt }] },
-                    config
-                }));
-            } catch (flashErr) {
-                response = await withRetry(() => ai.models.generateContent({
-                    model: 'gemini-3.1-pro-preview',
-                    contents: { parts: [{ inlineData: { mimeType: 'image/jpeg', data: base64Data } }, { text: prompt }] },
-                    config
-                }));
-            }
-
-            if (!response.text) throw new Error("Resposta inválida da IA.");
-            const result = JSON.parse(response.text.trim());
-            
-            const entryDate = new Date(now);
-            // Se faltar menos de 15 segundos, pegamos a vela seguinte à próxima para dar tempo do usuário agir
-            // Caso contrário, pegamos a próxima vela imediata
-            if (result.candleRemainingSeconds < 15) {
-                entryDate.setMinutes(now.getMinutes() + 2);
-            } else {
-                entryDate.setMinutes(now.getMinutes() + 1);
-            }
-            entryDate.setSeconds(0, 0);
-            result.entryTime = entryDate.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
-
-            setProgress(p => ({ ...p, result: 100 }));
-            await new Promise(r => setTimeout(r, 500));
+            const image = await compressImage(selectedImage);
+            const time = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+            const response = await postAPI('analyze', { image, time });
+            const result = await response.json();
+            if (!response.ok) throw new Error(result.error || 'Erro na análise. Tente novamente.');
+            result.entryTime = new Date(result.entryAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+            setCountdown(Math.max(0, Math.ceil((result.entryAt - Date.now()) / 1000)));
             setAnalysisResult(result);
-        } catch (err: any) {
-            console.error("AI Analysis Error:", err);
-            setError("Erro na análise. Tente novamente.");
+        } catch (error) {
+            setError(error instanceof Error && error.message ? error.message : 'Erro na análise. Tente novamente.');
         } finally {
+            progressTimers.forEach(timer => window.clearTimeout(timer));
+            analysisInProgress.current = false;
             setIsAnalyzing(false);
         }
     };
 
-    const [countdown, setCountdown] = useState<number | null>(null);
-
     useEffect(() => {
-        let timer: any;
-        if (analysisResult && analysisResult.recommendation !== 'AGUARDAR') {
-            timer = setInterval(() => {
-                const now = new Date();
-                const [hour, minute] = analysisResult.entryTime.split(':').map(Number);
-                const target = new Date();
-                target.setHours(hour, minute, 0, 0);
-                if (target.getTime() < now.getTime() - 30000) target.setDate(target.getDate() + 1);
-                const diff = Math.floor((target.getTime() - now.getTime()) / 1000);
-                if (diff > 0) setCountdown(diff);
-                else setCountdown(null);
-            }, 1000);
-        } else {
-            setCountdown(null);
-        }
-        return () => clearInterval(timer);
+        if (!analysisResult) return;
+        const updateCountdown = () => setCountdown(Math.max(0, Math.ceil((analysisResult.entryAt - Date.now()) / 1000)));
+        updateCountdown();
+        const timer = window.setInterval(() => {
+            updateCountdown();
+            if (Date.now() >= analysisResult.entryAt) window.clearInterval(timer);
+        }, 1000);
+        document.addEventListener('visibilitychange', updateCountdown);
+        return () => {
+            window.clearInterval(timer);
+            document.removeEventListener('visibilitychange', updateCountdown);
+        };
     }, [analysisResult]);
 
     if (isAnalyzing) {
@@ -401,10 +283,10 @@ const AIAnalysisPanel: React.FC<any> = ({ theme, isDarkMode, records, selectedDa
                             <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-transparent via-electric/40 to-transparent animate-pulse" />
                             <p className="text-[10px] font-black text-slate-500 uppercase tracking-[0.2em] mb-4">Recomendação</p>
                             <h3 className={`text-7xl font-black tracking-tighter mb-2 ${
-                                analysisResult.recommendation === 'CALL' ? 'text-electric drop-shadow-[0_0_15px_rgba(0,243,255,0.5)]' : 
+                                countdown === 0 ? 'text-slate-400' : analysisResult.recommendation === 'CALL' ? 'text-electric drop-shadow-[0_0_15px_rgba(0,243,255,0.5)]' :
                                 analysisResult.recommendation === 'PUT' ? 'text-[#ff4444] drop-shadow-[0_0_15px_rgba(255,68,68,0.5)]' : 'text-slate-400'
                             }`}>
-                                {analysisResult.recommendation === 'CALL' ? 'COMPRA' : analysisResult.recommendation === 'PUT' ? 'VENDA' : 'AGUARDAR'}
+                                {countdown === 0 ? 'EXPIRADO' : analysisResult.recommendation === 'CALL' ? 'COMPRA' : analysisResult.recommendation === 'PUT' ? 'VENDA' : 'AGUARDAR'}
                             </h3>
                             <div className="flex items-center justify-center gap-2">
                                 <span className="text-xs font-black uppercase text-white tracking-[0.2em]">{analysisResult.asset}</span>
@@ -417,7 +299,7 @@ const AIAnalysisPanel: React.FC<any> = ({ theme, isDarkMode, records, selectedDa
                             <div className="p-6 rounded-none bg-white/5 border border-white/10 text-center font-display">
                                 <p className="text-[10px] font-black text-slate-500 uppercase tracking-[0.2em] mb-2">Horário de Entrada</p>
                                 <p className="text-4xl font-black text-white tracking-widest">{analysisResult.entryTime}</p>
-                                {countdown !== null && (
+                                {countdown !== null && countdown > 0 && (
                                     <p className="text-[10px] font-black text-electric animate-pulse mt-2 uppercase tracking-[0.2em]">Entre em: {countdown}s</p>
                                 )}
                             </div>
@@ -527,313 +409,127 @@ const AIAnalysisPanel: React.FC<any> = ({ theme, isDarkMode, records, selectedDa
 // --- App Root Logic ---
 const App: React.FC<{ user: User; onLogout: () => void }> = ({ user, onLogout }) => {
     const [activeTab, setActiveTab] = useState<string>('dashboard');
-    const [isDarkMode, setIsDarkMode] = useState(() => {
-        const saved = localStorage.getItem('hrk_isDarkMode');
-        return saved !== null ? JSON.parse(saved) : true;
-    });
-    const [isPrivacyMode, setIsPrivacyMode] = useState(() => {
-        const saved = localStorage.getItem('hrk_isPrivacyMode');
-        return saved !== null ? JSON.parse(saved) : false;
-    });
+    const [isDarkMode, setIsDarkMode] = useState(() => readPreference('hrk_isDarkMode', true));
+    const [isPrivacyMode, setIsPrivacyMode] = useState(() => readPreference('hrk_isPrivacyMode', false));
 
     useEffect(() => {
-        localStorage.setItem('hrk_isDarkMode', JSON.stringify(isDarkMode));
-    }, [isDarkMode]);
-
-    useEffect(() => {
-        localStorage.setItem('hrk_isPrivacyMode', JSON.stringify(isPrivacyMode));
-    }, [isPrivacyMode]);
+        try {
+            localStorage.setItem('hrk_isDarkMode', JSON.stringify(isDarkMode));
+            localStorage.setItem('hrk_isPrivacyMode', JSON.stringify(isPrivacyMode));
+        } catch { /* Preferências opcionais. */ }
+    }, [isDarkMode, isPrivacyMode]);
 
     const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
-    const [savingStatus, setSavingStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
-    const [brokerages, setBrokerages] = useState<Brokerage[]>([]);
+    const { journal, status: savingStatus, write, setBrokerages, setGoals, save: saveData, reset, restore } = useJournal(user.id);
     const [activeBrokerageId, setActiveBrokerageId] = useState<string | null>(null);
-    const [records, setRecords] = useState<AppRecord[]>([]);
-    const [trash, setTrash] = useState<AppRecord[]>([]);
-    const [goals, setGoals] = useState<Goal[]>([]);
-    const [isLoading, setIsLoading] = useState(true);
     const [customEntryValue, setCustomEntryValue] = useState('');
     const [customPayout, setCustomPayout] = useState('');
     const [selectedDate, setSelectedDate] = useState(new Date());
 
-    const latestDataRef = useRef({ userId: user.id, brokerages, records, goals });
-    useEffect(() => { latestDataRef.current = { userId: user.id, brokerages, records, goals }; }, [user.id, brokerages, records, goals]);
-    
-    const activeBrokerage = useMemo(() => {
-        return brokerages.find(b => b.id === activeBrokerageId) || brokerages[0];
-    }, [brokerages, activeBrokerageId]);
-
+    const activeBrokerage = journal?.brokerages.find(b => b.id === activeBrokerageId) ?? journal?.brokerages[0];
     useEffect(() => {
-        if (activeBrokerage && !activeBrokerageId) {
-            setActiveBrokerageId(activeBrokerage.id);
-        }
-    }, [activeBrokerage, activeBrokerageId]);
-
+        setCustomEntryValue(String(activeBrokerage?.entryValue ?? ''));
+    }, [activeBrokerage?.id, activeBrokerage?.entryValue, selectedDate]);
     useEffect(() => {
-        if (!activeBrokerage) return;
-        const dateKey = getLocalDateString(selectedDate);
-        const sortedDays = records.filter((r): r is DailyRecord => r.recordType === 'day' && r.date < dateKey).sort((a,b) => b.id.localeCompare(a.id));
-        const startBal = sortedDays.length > 0 ? sortedDays[0].endBalanceUSD : (activeBrokerage?.initialBalance || 0);
-        const dailyRecordForSelectedDay = records.find((r): r is DailyRecord => r.id === dateKey && r.recordType === 'day');
-        const currentBalance = dailyRecordForSelectedDay?.endBalanceUSD ?? startBal;
-        const suggestedValue = activeBrokerage.entryValue;
-        setCustomEntryValue(String(suggestedValue));
-        setCustomPayout(String(activeBrokerage.payoutPercentage));
-    }, [activeBrokerage, records, selectedDate]);
-
-    const recalibrateHistory = useCallback((allRecords: AppRecord[], initialBal: number, brokerageId: string) => {
-        const otherRecords = allRecords.filter(r => r.brokerageId !== brokerageId);
-        const brokerageRecords = allRecords.filter(r => r.brokerageId === brokerageId)
-            .sort((a, b) => {
-                const dateA = a.recordType === 'day' ? a.id : a.date;
-                const dateB = b.recordType === 'day' ? b.id : b.date;
-                if (dateA !== dateB) return dateA.localeCompare(dateB);
-                const timeA = (a as any).timestamp || 0;
-                const timeB = (b as any).timestamp || 0;
-                return timeA - timeB;
-            });
-        
-        let runningBalance = initialBal;
-        const updatedBrokerageRecords = brokerageRecords.map(r => {
-            if (r.recordType === 'day') {
-                const winCount = r.trades.filter(t => t.result === 'win').length;
-                const lossCount = r.trades.filter(t => t.result === 'loss').length;
-                const netProfitUSD = Number(r.trades.reduce((acc, t) => acc + (t.result === 'win' ? t.entryValue * (t.payoutPercentage / 100) : -t.entryValue), 0).toFixed(2));
-                const endBalanceUSD = runningBalance + netProfitUSD;
-                const updated = { ...r, startBalanceUSD: runningBalance, winCount, lossCount, netProfitUSD, endBalanceUSD };
-                runningBalance = endBalanceUSD;
-                return updated;
-            } else {
-                const amount = r.recordType === 'deposit' ? r.amountUSD : -r.amountUSD;
-                runningBalance += amount;
-                return { ...r, runningBalanceUSD: runningBalance };
-            }
-        });
-
-        return [...otherRecords, ...updatedBrokerageRecords];
-    }, []);
-
-    const recalibrateAll = useCallback((allRecords: AppRecord[], allBrokerages: Brokerage[]) => {
-        let currentRecords = [...allRecords];
-        for (const b of allBrokerages) {
-            currentRecords = recalibrateHistory(currentRecords, b.initialBalance, b.id);
-        }
-        return currentRecords;
-    }, [recalibrateHistory]);
-
-    const updateBrokerageSetting = useCallback((id: string, field: string, value: any) => {
-        setBrokerages(prev => prev.map(b => b.id === id ? { ...b, [field]: value } : b));
-    }, []);
-
-    const fetchData = useCallback(async () => {
-        setIsLoading(true);
-        try {
-            const savedData = localStorage.getItem(`app_data_v2_${user.id}`);
-            if (savedData) {
-                const data = JSON.parse(savedData);
-                const loadedBrokerages = data.brokerages?.length ? data.brokerages : [{ id: crypto.randomUUID(), name: 'Gestão Profissional', initialBalance: 10, entryMode: 'percentage', entryValue: 10, payoutPercentage: 80, stopGainTrades: 3, stopLossTrades: 2, currency: 'USD', dailyGoalMode: 'percentage', dailyGoalValue: 3 }];
-                const recalibratedRecords = recalibrateAll(data.records || [], loadedBrokerages);
-                setBrokerages(loadedBrokerages); 
-                setRecords(recalibratedRecords); 
-                setGoals(data.goals || []);
-            } else {
-                // Default data if none exists
-                const defaultBrokerage: Brokerage = { 
-                    id: crypto.randomUUID(), 
-                    name: 'Gestão Profissional', 
-                    initialBalance: 10, 
-                    entryMode: 'percentage', 
-                    entryValue: 10, 
-                    payoutPercentage: 80, 
-                    stopGainTrades: 3, 
-                    stopLossTrades: 2, 
-                    currency: 'USD', 
-                    dailyGoalMode: 'percentage', 
-                    dailyGoalValue: 3 
-                };
-                setBrokerages([defaultBrokerage]);
-                setRecords([]);
-                setGoals([]);
-            }
-
-            // Load trash
-            const localTrash = localStorage.getItem(`trash_${user.id}`);
-            if (localTrash) {
-                try { setTrash(JSON.parse(localTrash)); } catch(e) {}
-            }
-        } catch (e) {
-            console.error(e);
-            // On error, reset to defaults
-            const defaultBrokerage: Brokerage = { 
-                id: crypto.randomUUID(), 
-                name: 'Gestão Profissional', 
-                initialBalance: 10, 
-                entryMode: 'percentage', 
-                entryValue: 10, 
-                payoutPercentage: 80, 
-                stopGainTrades: 3, 
-                stopLossTrades: 2, 
-                currency: 'USD', 
-                dailyGoalMode: 'percentage', 
-                dailyGoalValue: 3 
-            };
-            setBrokerages([defaultBrokerage]);
-        } finally {
-            setIsLoading(false);
-        }
-    }, [user.id, recalibrateAll]);
-
-    useEffect(() => { fetchData(); }, [fetchData]);
-
-    const saveData = useCallback(async () => {
-        setSavingStatus('saving');
-        try {
-            const payload = { 
-                userId: latestDataRef.current.userId, 
-                brokerages: latestDataRef.current.brokerages, 
-                records: latestDataRef.current.records, 
-                goals: latestDataRef.current.goals 
-            };
-            localStorage.setItem(`app_data_v2_${user.id}`, JSON.stringify(payload));
-            setSavingStatus('saved'); 
-            setTimeout(() => setSavingStatus('idle'), 2000);
-        } catch (error: any) { 
-            console.error("Save error:", error);
-            setSavingStatus('error'); 
-        }
-    }, [user.id]);
-
-    const debouncedSave = useDebouncedCallback(saveData, 1000);
-
-    useEffect(() => {
-        if (!isLoading) debouncedSave();
-    }, [brokerages, records, goals, isLoading, debouncedSave]);
-
-    const addRecord = (win: number, loss: number, customEntry?: number, customPayout?: number, isSoros?: boolean) => {
-        if (!activeBrokerage) return;
-        setRecords(prev => {
-            const dateKey = getLocalDateString(selectedDate);
-            const sortedPrevious = prev.filter((r): r is DailyRecord => r.recordType === 'day' && r.brokerageId === activeBrokerage.id && r.date < dateKey).sort((a,b) => b.id.localeCompare(a.id));
-            const startBal = sortedPrevious.length > 0 ? sortedPrevious[0].endBalanceUSD : (activeBrokerage.initialBalance || 0);
-            const dailyRecordForSelectedDay = prev.find((r): r is DailyRecord => r.id === dateKey && r.recordType === 'day' && r.brokerageId === activeBrokerage.id);
-            const currentBalance = dailyRecordForSelectedDay?.endBalanceUSD ?? startBal;
-            const suggestedEntryValue = activeBrokerage.entryMode === 'fixed' ? activeBrokerage.entryValue : currentBalance * (activeBrokerage.entryValue / 100);
-            const entryValue = (customEntry && customEntry > 0) ? customEntry : suggestedEntryValue;
-            const payout = (customPayout && customPayout > 0) ? customPayout : activeBrokerage.payoutPercentage;
-            const newTrades: Trade[] = [];
-            for(let i=0; i<win; i++) newTrades.push({ id: crypto.randomUUID(), result: 'win', entryValue, payoutPercentage: payout, timestamp: Date.now(), isSoros });
-            for(let i=0; i<loss; i++) newTrades.push({ id: crypto.randomUUID(), result: 'loss', entryValue, payoutPercentage: payout, timestamp: Date.now(), isSoros });
-            const existingIdx = prev.findIndex(r => r.id === dateKey && r.recordType === 'day' && r.brokerageId === activeBrokerage.id);
-            let updatedRecords = [...prev];
-            if (existingIdx >= 0) {
-                const rec = updatedRecords[existingIdx] as DailyRecord;
-                updatedRecords[existingIdx] = { ...rec, trades: [...rec.trades, ...newTrades] };
-            } else {
-                updatedRecords.push({ recordType: 'day', brokerageId: activeBrokerage.id, id: dateKey, date: dateKey, trades: newTrades, startBalanceUSD: 0, winCount: 0, lossCount: 0, netProfitUSD: 0, endBalanceUSD: 0 });
-            }
-            return recalibrateHistory(updatedRecords, activeBrokerage.initialBalance, activeBrokerage.id);
-        });
-    };
-
-    const deleteTrade = (id: string, dateId: string) => {
-        if (!activeBrokerage) return;
-        setRecords(prev => {
-            const updated = prev.map(r => (r.id === dateId && r.recordType === 'day' && r.brokerageId === activeBrokerage.id) ? { ...r, trades: r.trades.filter(t => t.id !== id) } : r);
-            return recalibrateHistory(updated, activeBrokerage.initialBalance, activeBrokerage.id);
-        });
-    };
-
-    const addTransaction = (type: 'deposit' | 'withdrawal', amount: number, notes: string = '') => {
-        if (!activeBrokerage || amount <= 0) return;
-        setRecords(prev => {
-            const dateKey = getLocalDateString(selectedDate);
-            const newTransaction: TransactionRecord = {
-                recordType: type,
-                brokerageId: activeBrokerage.id,
-                id: crypto.randomUUID(),
-                date: dateKey,
-                displayDate: selectedDate.toLocaleDateString('pt-BR'),
-                amountUSD: amount,
-                notes,
-                timestamp: Date.now()
-            };
-            return recalibrateHistory([...prev, newTransaction], activeBrokerage.initialBalance, activeBrokerage.id);
-        });
-    };
-
-    const deleteTransaction = (id: string) => {
-        if (!activeBrokerage) return;
-        setRecords(prev => {
-            const updated = prev.filter(r => r.id !== id);
-            return recalibrateHistory(updated, activeBrokerage.initialBalance, activeBrokerage.id);
-        });
-    };
-
-    const handleReset = () => { 
-        if(confirm("ATENÇÃO: Isso apagará todo o histórico de operações permanentemente no servidor. Deseja continuar? (Uma cópia será salva na Lixeira local)")) { 
-            setTrash([...records]);
-            localStorage.setItem(`trash_${user.id}`, JSON.stringify(records));
-            setRecords([]); 
-            alert("Histórico movido para a Lixeira local. Você pode restaurá-lo nas Configurações se necessário.");
-        } 
-    };
-
-    const restoreTrash = () => {
-        if (trash.length > 0) {
-            setRecords([...trash]);
-            setTrash([]);
-            localStorage.removeItem(`trash_${user.id}`);
-            alert("Histórico restaurado com sucesso!");
-        }
-    };
-
-    const brokerageBalances = useMemo(() => {
-        return brokerages.map(b => {
-            const bRecords = records.filter(r => r.brokerageId === b.id)
-                .sort((a, b) => {
-                    const dateA = a.recordType === 'day' ? a.id : a.date;
-                    const dateB = b.recordType === 'day' ? b.id : b.date;
-                    if (dateA !== dateB) return dateA.localeCompare(dateB);
-                    return ((a as any).timestamp || 0) - ((b as any).timestamp || 0);
-                });
-            
-            if (bRecords.length === 0) return { name: b.name, balance: b.initialBalance, currency: b.currency };
-            
-            const last = bRecords[bRecords.length - 1];
-            const balance = last.recordType === 'day' ? last.endBalanceUSD : (last as TransactionRecord).runningBalanceUSD || 0;
-            return { name: b.name, balance, currency: b.currency };
-        });
-    }, [brokerages, records]);
+        setCustomPayout(String(activeBrokerage?.payoutPercentage ?? ''));
+    }, [activeBrokerage?.id, activeBrokerage?.payoutPercentage]);
 
     const theme = useThemeClasses(isDarkMode);
-    if (isLoading) return <div className={`h-screen flex items-center justify-center ${theme.bg}`}><div className="w-10 h-10 border-4 border-electric border-t-transparent rounded-full animate-spin" /></div>;
+    if (!journal || !activeBrokerage) {
+        return <div className={`h-screen p-8 ${theme.bg} ${theme.text}`} role="alert">
+            <p>Não foi possível abrir o histórico local. Os dados originais foram preservados.</p>
+            <button className="mt-4 underline" onClick={onLogout}>Sair</button>
+        </div>;
+    }
 
+    const { records, trash, goals, brokerages } = journal;
     const dateStr = getLocalDateString(selectedDate);
-    const brokerageRecords = records.filter(r => r.brokerageId === activeBrokerage?.id);
-    
-    // Helper to get balance from a record
-    const getRecordBalance = (r: AppRecord) => r.recordType === 'day' ? r.endBalanceUSD : (r as TransactionRecord).runningBalanceUSD || 0;
-    const getRecordDate = (r: AppRecord) => r.recordType === 'day' ? r.id : r.date;
+    const brokerageRecords = records.filter(record => record.brokerageId === activeBrokerage.id);
+    const dailyRecord = brokerageRecords.find((record): record is DailyRecord => record.recordType === 'day' && record.id === dateStr);
+    const dayTransactions = brokerageRecords.filter((record): record is TransactionRecord =>
+        record.recordType !== 'day' && record.date === dateStr).sort(compareRecords);
+    const startBalDashboard = balanceThrough(brokerageRecords, activeBrokerage, dateStr, false);
+    const currentBalanceForDashboard = balanceThrough(brokerageRecords, activeBrokerage, dateStr);
+    const brokerageBalances = brokerages.map(brokerage => ({
+        name: brokerage.name, balance: balanceThrough(records, brokerage, '9999-12-31'), currency: brokerage.currency
+    }));
 
-    const recordsOnDay = brokerageRecords.filter(r => getRecordDate(r) === dateStr)
-        .sort((a, b) => ((a as any).timestamp || 0) - ((b as any).timestamp || 0));
-    
-    const recordsBeforeDay = brokerageRecords.filter(r => getRecordDate(r) < dateStr)
-        .sort((a, b) => {
-             const d1 = getRecordDate(a);
-             const d2 = getRecordDate(b);
-             if (d1 !== d2) return d1.localeCompare(d2);
-             return ((a as any).timestamp || 0) - ((b as any).timestamp || 0);
+    const updateBrokerageSetting = (id: string, field: keyof Brokerage, value: Brokerage[keyof Brokerage]) =>
+        setBrokerages(previous => previous.map(b => b.id === id ? { ...b, [field]: value } : b));
+
+    const addRecord = (result: Trade['result'], quantity: number, mode: Brokerage['entryMode'], entry: number, payout: number, isSoros: boolean) =>
+        write(current => {
+            const brokerage = current.brokerages.find(b => b.id === activeBrokerage.id);
+            if (!brokerage) throw new JournalError('Corretora indisponível.');
+            if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > 1000 ||
+                !Number.isFinite(payout) || payout < 0 || payout > 100) {
+                throw new JournalError('Informe uma quantidade entre 1 e 1.000 e um payout entre 0 e 100%.');
+            }
+
+            const daily = current.records.find((record): record is DailyRecord =>
+                record.recordType === 'day' && record.brokerageId === brokerage.id && record.id === dateStr);
+            const wins = daily?.winCount ?? 0;
+            const losses = daily?.lossCount ?? 0;
+            if ((brokerage.stopGainTrades > 0 && (wins >= brokerage.stopGainTrades || wins + (result === 'win' ? quantity : 0) > brokerage.stopGainTrades)) ||
+                (brokerage.stopLossTrades > 0 && (losses >= brokerage.stopLossTrades || losses + (result === 'loss' ? quantity : 0) > brokerage.stopLossTrades))) {
+                throw new JournalError('O lote excede o limite diário de operações da corretora.');
+            }
+            const balance = balanceThrough(current.records, brokerage, dateStr);
+            const entryValue = roundMoney(mode === 'fixed' || isSoros ? entry : balance * entry / 100);
+            if (!Number.isFinite(entryValue) || entryValue <= 0 || !Number.isFinite(entryValue * quantity)) {
+                throw new JournalError('O valor da entrada deve ser maior que zero.');
+            }
+            const timestamp = Date.now();
+            const newTrades = Array.from({ length: quantity }, (): Trade => ({
+                id: crypto.randomUUID(), result, entryValue, payoutPercentage: payout, timestamp, isSoros
+            }));
+            const updated: DailyRecord = daily ? { ...daily, trades: [...daily.trades, ...newTrades] } : {
+                recordType: 'day', brokerageId: brokerage.id, id: dateStr, date: dateStr, trades: newTrades,
+                startBalanceUSD: 0, winCount: 0, lossCount: 0, netProfitUSD: 0, endBalanceUSD: 0
+            };
+            const next = daily ? current.records.map(record => record === daily ? updated : record) : [...current.records, updated];
+            return { ...current, records: recalibrateHistory(next, brokerage) };
         });
 
-    const lastRecordBeforeDay = recordsBeforeDay[recordsBeforeDay.length - 1];
-    const startBalDashboard = lastRecordBeforeDay ? getRecordBalance(lastRecordBeforeDay) : (activeBrokerage?.initialBalance || 0);
+    const deleteTrade = (id: string, dateId: string) => write(current => {
+        const brokerage = current.brokerages.find(b => b.id === activeBrokerage.id);
+        if (!brokerage) throw new JournalError('Corretora indisponível.');
+        const next = current.records.map(record => record.recordType === 'day' && record.id === dateId && record.brokerageId === brokerage.id
+            ? { ...record, trades: record.trades.filter(trade => trade.id !== id) } : record);
+        return { ...current, records: recalibrateHistory(next, brokerage) };
+    });
 
-    const lastRecordOfDay = recordsOnDay[recordsOnDay.length - 1];
-    const currentBalanceForDashboard = lastRecordOfDay ? getRecordBalance(lastRecordOfDay) : startBalDashboard;
+    const addTransaction = (type: TransactionRecord['recordType'], amount: number, notes = '') => write(current => {
+        const brokerage = current.brokerages.find(b => b.id === activeBrokerage.id);
+        if (!brokerage) throw new JournalError('Corretora indisponível.');
+        const value = roundMoney(amount);
+        if (!Number.isFinite(value) || value <= 0) throw new JournalError('O valor da movimentação deve ser maior que zero.');
+        const balance = balanceThrough(current.records, brokerage, dateStr);
+        if (type === 'withdrawal' && value > balance) throw new JournalError('Saldo insuficiente na data selecionada.');
+        if (type === 'deposit' && !Number.isFinite(balance + value)) throw new JournalError('Valor da movimentação inválido.');
+        const transaction: TransactionRecord = {
+            recordType: type, brokerageId: brokerage.id, id: crypto.randomUUID(), date: dateStr,
+            displayDate: selectedDate.toLocaleDateString('pt-BR'), amountUSD: value, notes, timestamp: Date.now()
+        };
+        return { ...current, records: recalibrateHistory([...current.records, transaction], brokerage) };
+    });
 
-    const dailyRecord = recordsOnDay.find((r): r is DailyRecord => r.recordType === 'day');
-    const dayTransactions = recordsOnDay.filter((r): r is TransactionRecord => r.recordType === 'deposit' || r.recordType === 'withdrawal');
+    const deleteTransaction = (id: string) => write(current => {
+        const brokerage = current.brokerages.find(b => b.id === activeBrokerage.id);
+        if (!brokerage) throw new JournalError('Corretora indisponível.');
+        const next = current.records.filter(record => record.recordType === 'day' || record.brokerageId !== brokerage.id || record.id !== id);
+        return { ...current, records: recalibrateHistory(next, brokerage) };
+    });
+
+    const handleReset = async () => {
+        if (confirm('Mover o histórico de operações e movimentações para a Lixeira local?') && await reset()) {
+            toast.success('Histórico movido para a Lixeira local.');
+        }
+    };
+
+    const restoreTrash = async () => {
+        if (await restore()) toast.success('Histórico restaurado com sucesso.');
+    };
 
     // LÓGICA DE META DIÁRIA
     const currentMonthStr = getLocalMonthString();
@@ -1029,19 +725,16 @@ const App: React.FC<{ user: User; onLogout: () => void }> = ({ user, onLogout })
                             setCustomPayout={setCustomPayout} 
                             addRecord={addRecord} 
                             deleteTrade={deleteTrade} 
-                            addTransaction={addTransaction}
                             deleteTransaction={deleteTransaction}
                             selectedDateString={dateStr} 
                             setSelectedDate={setSelectedDate} 
                             dailyRecordForSelectedDay={dailyRecord} 
                             transactionsForSelectedDay={dayTransactions}
-                            startBalanceForSelectedDay={startBalDashboard} 
                             currentBalanceForDashboard={currentBalanceForDashboard}
                             isDarkMode={isDarkMode} 
                             isPrivacyMode={isPrivacyMode}
                             setIsPrivacyMode={setIsPrivacyMode}
                             dailyGoalTarget={activeDailyGoal} 
-                            isLoading={isLoading}
                             records={records}
                         />
                     )}
@@ -1058,7 +751,7 @@ const App: React.FC<{ user: User; onLogout: () => void }> = ({ user, onLogout })
                     {activeTab === 'history' && <HistoryPanel isDarkMode={isDarkMode} isPrivacyMode={isPrivacyMode} activeBrokerage={activeBrokerage} records={records} />}
                     {activeTab === 'soros' && <SorosCalculatorPanel theme={theme} activeBrokerage={activeBrokerage} />}
                     {activeTab === 'goals' && <GoalsPanel theme={theme} goals={goals} setGoals={setGoals} records={records} activeBrokerage={activeBrokerage} />}
-                    {activeTab === 'management-sheet' && <ManagementSheetPanel theme={theme} activeBrokerage={activeBrokerage} isDarkMode={isDarkMode} records={records} selectedDate={selectedDate} setSelectedDate={setSelectedDate} isPrivacyMode={isPrivacyMode} />}
+                    {activeTab === 'management-sheet' && <ManagementSheetPanel theme={theme} activeBrokerage={activeBrokerage} records={records} selectedDate={selectedDate} setSelectedDate={setSelectedDate} isPrivacyMode={isPrivacyMode} />}
                     {activeTab === 'admin' && user.isAdmin && <AdminPanel theme={theme} adminId={user.id} />}
                 {activeTab === 'settings' && (
                     <SettingsPanel 
@@ -1072,6 +765,8 @@ const App: React.FC<{ user: User; onLogout: () => void }> = ({ user, onLogout })
                         isDarkMode={isDarkMode}
                         setIsDarkMode={setIsDarkMode}
                         addTransaction={addTransaction}
+                        selectedDateString={dateStr}
+                        setSelectedDate={setSelectedDate}
                     />
                 )}
                 </div>
@@ -1127,6 +822,7 @@ const App: React.FC<{ user: User; onLogout: () => void }> = ({ user, onLogout })
 const SavingStatusIndicator: React.FC<{status: string}> = ({status}) => {
     if (status === 'saving') return <div className="flex items-center gap-2 text-[10px] font-black uppercase text-slate-500"><ArrowPathIcon className="w-3 h-3 animate-spin" /> Salvando...</div>;
     if (status === 'saved') return <div className="flex items-center gap-2 text-[10px] font-black uppercase text-green-500"><CheckIcon className="w-3 h-3" /> Sincronizado</div>;
+    if (status === 'error') return <div className="text-[10px] font-black uppercase text-red-500">Falha ao salvar</div>;
     return null;
 };
 
@@ -1414,9 +1110,10 @@ const AdminPanel: React.FC<{ theme: any, adminId: number }> = ({ theme, adminId 
 // For brevity, assuming they are within this file but omitted in the update to focus on the change.
 // (I will keep the logic from the previous provided file structure)
 
-const DashboardPanel: React.FC<any> = ({ activeBrokerage, updateBrokerageSetting, customEntryValue, setCustomEntryValue, customPayout, setCustomPayout, addRecord, deleteTrade, addTransaction, deleteTransaction, selectedDateString, setSelectedDate, dailyRecordForSelectedDay, transactionsForSelectedDay, startBalanceForSelectedDay, currentBalanceForDashboard, isDarkMode, isPrivacyMode, setIsPrivacyMode, dailyGoalTarget, isLoading, records }) => {
+const DashboardPanel: React.FC<any> = ({ activeBrokerage, updateBrokerageSetting, customEntryValue, setCustomEntryValue, customPayout, setCustomPayout, addRecord, deleteTrade, deleteTransaction, selectedDateString, setSelectedDate, dailyRecordForSelectedDay, transactionsForSelectedDay, currentBalanceForDashboard, isDarkMode, isPrivacyMode, setIsPrivacyMode, dailyGoalTarget, records }) => {
     const theme = useThemeClasses(isDarkMode);
     const [quantity, setQuantity] = useState('1');
+    const [isAdding, setIsAdding] = useState(false);
     const [isNextTradeSoros, setIsNextTradeSoros] = useState(false);
     const [entryMode, setEntryMode] = useState<'fixed' | 'percentage'>(activeBrokerage?.entryMode || 'percentage');
 
@@ -1433,37 +1130,29 @@ const DashboardPanel: React.FC<any> = ({ activeBrokerage, updateBrokerageSetting
     const currentProfit = dailyRecordForSelectedDay?.netProfitUSD ?? 0;
     const currentBalance = currentBalanceForDashboard;
 
-    const entryValueNum = entryMode === 'fixed' 
-        ? (parseFloat(customEntryValue) || 0)
-        : (currentBalance * ((parseFloat(customEntryValue) || 0) / 100));
+    const entry = customEntryValue.trim() === '' ? 0 : Number(customEntryValue);
+    const entryValueNum = roundMoney(entryMode === 'fixed' || isNextTradeSoros ? entry : currentBalance * entry / 100);
 
-    const handlePayoutChange = (val: string) => {
-        setCustomPayout(val);
-        const num = parseFloat(val);
-        if (!isNaN(num)) {
-            updateBrokerageSetting(activeBrokerage.id, 'payoutPercentage', num);
+    const handlePayoutChange = (value: string) => {
+        setCustomPayout(value);
+        const payout = Number(value);
+        if (value.trim() && Number.isFinite(payout) && payout >= 0 && payout <= 100) {
+            void updateBrokerageSetting(activeBrokerage.id, 'payoutPercentage', payout);
         }
     };
 
-    const handleQuickAdd = (type: 'win' | 'loss') => {
-         const payout = parseFloat(customPayout) || 0;
-         const qty = parseInt(quantity) || 1;
-         
-         if (entryValueNum <= 0) {
-             toast.error("O valor da entrada deve ser maior que zero.");
-             return;
-         }
-         if (payout < 0 || payout > 100) {
-             toast.error("O payout deve estar entre 0 e 100%.");
-             return;
-         }
-
-         if (type === 'win') addRecord(qty, 0, entryValueNum, payout, isNextTradeSoros);
-         else addRecord(0, qty, entryValueNum, payout, isNextTradeSoros);
-         
-         setQuantity('1');
-         setIsNextTradeSoros(false);
-         toast.success(`Operação ${type.toUpperCase()} adicionada!`);
+    const handleQuickAdd = async (type: Trade['result']) => {
+        const payout = customPayout.trim() === '' ? NaN : Number(customPayout);
+        setIsAdding(true);
+        try {
+            if (!await addRecord(type, Number(quantity), entryMode, entry, payout, isNextTradeSoros)) return;
+            setQuantity('1');
+            setIsNextTradeSoros(false);
+            if (isNextTradeSoros) setCustomEntryValue(String(activeBrokerage.entryValue));
+            toast.success(`Operação ${type.toUpperCase()} adicionada!`);
+        } finally {
+            setIsAdding(false);
+        }
     };
 
     const handleSoros = () => {
@@ -1482,9 +1171,10 @@ const DashboardPanel: React.FC<any> = ({ activeBrokerage, updateBrokerageSetting
     const dailyGoalPercent = dailyGoalTarget > 0 ? (currentProfit / dailyGoalTarget) * 100 : 0;
 
     const payoutNum = parseFloat(customPayout) || 0;
-    const qtyNum = parseInt(quantity) || 1;
-    const estimatedProfit = entryValueNum * (payoutNum / 100) * qtyNum;
-    const estimatedLoss = entryValueNum * qtyNum;
+    const qty = Number(quantity);
+    const qtyNum = Number.isSafeInteger(qty) && qty > 0 && qty <= 1000 ? qty : 0;
+    const estimatedProfit = Number.isFinite(entryValueNum) ? roundMoney(entryValueNum * payoutNum / 100 * qtyNum) : 0;
+    const estimatedLoss = Number.isFinite(entryValueNum) ? roundMoney(entryValueNum * qtyNum) : 0;
 
     const stopWinReached = activeBrokerage.stopGainTrades > 0 && dailyRecordForSelectedDay && dailyRecordForSelectedDay.winCount >= activeBrokerage.stopGainTrades;
     const stopLossReached = activeBrokerage.stopLossTrades > 0 && dailyRecordForSelectedDay && dailyRecordForSelectedDay.lossCount >= activeBrokerage.stopLossTrades;
@@ -1499,15 +1189,10 @@ const DashboardPanel: React.FC<any> = ({ activeBrokerage, updateBrokerageSetting
     // Chart Data
     const chartData = useMemo(() => {
         const brokerageRecords = records.filter((r: any) => r.brokerageId === activeBrokerage?.id);
-        const sorted = [...brokerageRecords].sort((a, b) => {
-            const dateA = a.recordType === 'day' ? a.id : a.date;
-            const dateB = b.recordType === 'day' ? b.id : b.date;
-            if (dateA !== dateB) return dateA.localeCompare(dateB);
-            return (a.timestamp || 0) - (b.timestamp || 0);
-        });
+        const sorted = [...brokerageRecords].sort(compareRecords);
 
         return sorted.slice(-15).map(r => {
-            const balance = r.recordType === 'day' ? r.endBalanceUSD : (r as TransactionRecord).runningBalanceUSD || 0;
+            const balance = recordBalance(r);
             return {
                 date: r.recordType === 'day' ? r.id.slice(5) : r.date.slice(5),
                 balance: balance
@@ -1534,16 +1219,13 @@ const DashboardPanel: React.FC<any> = ({ activeBrokerage, updateBrokerageSetting
                 <input 
                     type="date" 
                     value={selectedDateString} 
-                    onChange={(e) => setSelectedDate(new Date(e.target.value + 'T12:00:00'))} 
+                    onChange={event => { if (event.target.value) setSelectedDate(new Date(event.target.value + 'T12:00:00')); }}
                     className={`w-full md:w-auto border rounded-lg px-6 py-3 text-sm font-black uppercase tracking-widest focus:outline-none ${theme.input} border-white/10`} 
                 />
             </div>
 
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-                {isLoading ? (
-                    [1, 2, 3, 4].map(i => <Skeleton key={i} className="h-32" />)
-                ) : (
-                    kpis.map((kpi, i) => (
+                {kpis.map((kpi, i) => (
                         <GlassCard key={i} theme={theme} className="flex flex-col justify-between group hover:border-electric/30 transition-all duration-300 relative overflow-hidden">
                             <div className="flex justify-between items-start mb-2">
                                 <p className="text-[10px] uppercase font-black text-slate-500 tracking-[0.2em]">{kpi.label}</p>
@@ -1581,8 +1263,7 @@ const DashboardPanel: React.FC<any> = ({ activeBrokerage, updateBrokerageSetting
                                 </div>
                             )}
                         </GlassCard>
-                    ))
-                )}
+                    ))}
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
@@ -1606,7 +1287,7 @@ const DashboardPanel: React.FC<any> = ({ activeBrokerage, updateBrokerageSetting
 
                     <div className="space-y-4 flex-1 flex flex-col justify-between">
                         <div className="space-y-4">
-                            <div className="grid grid-cols-2 gap-4">
+                            <div className="grid grid-cols-3 gap-4">
                                 <div>
                                     <label className="block text-[10px] font-black uppercase tracking-widest text-slate-500 mb-2">Entrada ({entryMode === 'fixed' ? currencySymbol : '%'})</label>
                                     <input 
@@ -1623,6 +1304,13 @@ const DashboardPanel: React.FC<any> = ({ activeBrokerage, updateBrokerageSetting
                                         value={customPayout}
                                         onChange={(e) => handlePayoutChange(e.target.value)}
                                         className={`w-full px-4 py-3 rounded-lg font-black text-sm uppercase tracking-widest ${theme.input} border border-white/10`}
+                                    />
+                                </div>
+                                <div>
+                                    <label htmlFor="trade-quantity" className="block text-[10px] font-black uppercase tracking-widest text-slate-500 mb-2">Quantidade</label>
+                                    <input id="trade-quantity" type="number" min={1} max={1000} step={1} value={quantity}
+                                        onChange={event => setQuantity(event.target.value)}
+                                        className={`w-full px-4 py-3 rounded-lg font-black text-sm tracking-widest ${theme.input} border border-white/10`}
                                     />
                                 </div>
                             </div>
@@ -1651,7 +1339,7 @@ const DashboardPanel: React.FC<any> = ({ activeBrokerage, updateBrokerageSetting
                                     variant="success" 
                                     className="flex-1" 
                                     onClick={() => handleQuickAdd('win')}
-                                    disabled={stopWinReached || stopLossReached}
+                                    disabled={isAdding || stopWinReached || stopLossReached}
                                 >
                                     WIN
                                 </ActionButton>
@@ -1659,7 +1347,7 @@ const DashboardPanel: React.FC<any> = ({ activeBrokerage, updateBrokerageSetting
                                     variant="danger" 
                                     className="flex-1" 
                                     onClick={() => handleQuickAdd('loss')}
-                                    disabled={stopWinReached || stopLossReached}
+                                    disabled={isAdding || stopWinReached || stopLossReached}
                                 >
                                     LOSS
                                 </ActionButton>
@@ -1727,9 +1415,28 @@ const DashboardPanel: React.FC<any> = ({ activeBrokerage, updateBrokerageSetting
                                         </td>
                                     </tr>
                                 ))}
-                                {(!dailyRecordForSelectedDay?.trades || dailyRecordForSelectedDay.trades.length === 0) && (
+                                {transactionsForSelectedDay.map((transaction: TransactionRecord) => (
+                                    <tr key={transaction.id}>
+                                        <td className="py-4 text-[10px] font-bold text-slate-400">
+                                            {transaction.timestamp ? new Date(transaction.timestamp).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : '—'}
+                                        </td>
+                                        <td className="py-4 text-[10px] font-black text-slate-400">
+                                            {transaction.recordType === 'deposit' ? 'Depósito' : 'Saque'}
+                                        </td>
+                                        <td className="py-4 text-[10px] font-black text-slate-300">
+                                            {transaction.recordType === 'deposit' ? '+' : '-'}{currencySymbol} {formatMoney(transaction.amountUSD)}
+                                        </td>
+                                        <td className="py-4 text-right">
+                                            <button type="button" aria-label="Excluir movimentação" onClick={() => deleteTransaction(transaction.id)}
+                                                className="p-1 text-slate-600 hover:text-red-500 transition-colors">
+                                                <TrashIcon className="w-3 h-3" />
+                                            </button>
+                                        </td>
+                                    </tr>
+                                ))}
+                                {!dailyRecordForSelectedDay?.trades.length && transactionsForSelectedDay.length === 0 && (
                                     <tr>
-                                        <td colSpan={3} className="py-8 text-center text-[10px] font-medium text-slate-500 italic">
+                                        <td colSpan={4} className="py-8 text-center text-[10px] font-medium text-slate-500 italic">
                                             Vazio
                                         </td>
                                     </tr>
@@ -1755,8 +1462,10 @@ const CompoundInterestPanel: React.FC<any> = ({ isDarkMode, activeBrokerage, rec
     const tableData = useMemo(() => {
         if (!activeBrokerage) return [];
         const rows = [];
-        const sortedRealRecords = records.filter((r: AppRecord): r is DailyRecord => r.recordType === 'day' && r.brokerageId === activeBrokerage?.id && r.trades.length > 0).sort((a: DailyRecord, b: DailyRecord) => a.id.localeCompare(b.id));
-        let startDate = sortedRealRecords.length > 0 ? new Date(sortedRealRecords[0].id + 'T12:00:00') : new Date();
+        const sortedRealRecords = (records as AppRecord[]).filter(record =>
+            record.brokerageId === activeBrokerage.id && (record.recordType !== 'day' || record.trades.length > 0)
+        ).sort(compareRecords);
+        const startDate = sortedRealRecords.length ? new Date(recordDate(sortedRealRecords[0]) + 'T12:00:00') : new Date();
         startDate.setHours(12,0,0,0);
         let runningBalance = activeBrokerage?.initialBalance || 0;
         
@@ -1769,9 +1478,9 @@ const CompoundInterestPanel: React.FC<any> = ({ isDarkMode, activeBrokerage, rec
             const isPast = dateId < todayStr;
             
             const dayRecords = records.filter((r: any) => 
-                (r.recordType === 'day' ? r.id : r.date) === dateId && 
+                recordDate(r) === dateId &&
                 r.brokerageId === activeBrokerage?.id
-            ).sort((a: any, b: any) => (a.timestamp || 0) - (b.timestamp || 0));
+            ).sort(compareRecords);
 
             const realRecord = dayRecords.find((r: any) => r.recordType === 'day' && r.trades.length > 0);
             const transactions = dayRecords.filter((r: any) => r.recordType === 'deposit' || r.recordType === 'withdrawal');
@@ -1784,7 +1493,7 @@ const CompoundInterestPanel: React.FC<any> = ({ isDarkMode, activeBrokerage, rec
             
             if (realRecord) {
                 profit = realRecord.netProfitUSD + transProfit; 
-                final = initial + profit;
+                final = roundMoney(initial + profit);
                 status = profit >= 0 ? 'META BATIDA' : 'STOP-LOSS';
                 isProjection = false;
                 hasOperation = true;
@@ -1984,15 +1693,10 @@ const HistoryPanel: React.FC<any> = ({ isDarkMode, isPrivacyMode, activeBrokerag
     // Chart Data logic moved from Dashboard
     const chartData = useMemo(() => {
         const brokerageRecords = records.filter((r: any) => r.brokerageId === activeBrokerage?.id);
-        const sorted = [...brokerageRecords].sort((a, b) => {
-            const dateA = a.recordType === 'day' ? a.id : a.date;
-            const dateB = b.recordType === 'day' ? b.id : b.date;
-            if (dateA !== dateB) return dateA.localeCompare(dateB);
-            return (a.timestamp || 0) - (b.timestamp || 0);
-        });
+        const sorted = [...brokerageRecords].sort(compareRecords);
 
         return sorted.slice(-30).map(r => {
-            const balance = r.recordType === 'day' ? r.endBalanceUSD : (r as TransactionRecord).runningBalanceUSD || 0;
+            const balance = recordBalance(r);
             return {
                 date: r.recordType === 'day' ? r.id.slice(5) : r.date.slice(5),
                 balance: balance
@@ -2276,7 +1980,7 @@ const HistoryPanel: React.FC<any> = ({ isDarkMode, isPrivacyMode, activeBrokerag
 
 const SorosCalculatorPanel: React.FC<any> = ({ theme, activeBrokerage }) => {
     const [initialValue, setInitialValue] = useState('10');
-    const [payout, setPayout] = useState(String(activeBrokerage?.payoutPercentage || 80));
+    const [payout, setPayout] = useState(String(activeBrokerage?.payoutPercentage ?? 80));
     const [levels, setLevels] = useState('3');
     const currencySymbol = activeBrokerage?.currency === 'USD' ? '$' : 'R$';
     const calculateSoros = () => {
@@ -2330,7 +2034,7 @@ const GoalsPanel: React.FC<any> = ({ theme, goals, setGoals, records, activeBrok
     
     const currencySymbol = activeBrokerage?.currency === 'USD' ? '$' : 'R$';
     
-    const addGoal = () => {
+    const addGoal = async () => {
         if (!newGoalName || !newGoalAmount || !activeBrokerage) return;
         if (newGoalType === 'custom' && !newGoalDeadline) return;
         
@@ -2343,13 +2047,13 @@ const GoalsPanel: React.FC<any> = ({ theme, goals, setGoals, records, activeBrok
             deadline: newGoalType === 'custom' ? newGoalDeadline : undefined,
             createdAt: Date.now() 
         };
-        setGoals([...goals, goal]);
+        if (!await setGoals((previous: Goal[]) => [...previous, goal])) return;
         setNewGoalName('');
         setNewGoalAmount('');
         setNewGoalDeadline('');
     };
     
-    const deleteGoal = (id: string) => setGoals(goals.filter((g: Goal) => g.id !== id));
+    const deleteGoal = (id: string) => setGoals((previous: Goal[]) => previous.filter(goal => goal.id !== id));
     
     const calculateProgress = (goal: Goal) => {
         const brokerageRecords = records.filter((r: any) => r.recordType === 'day' && r.brokerageId === activeBrokerage?.id);
@@ -2483,11 +2187,12 @@ const GoalsPanel: React.FC<any> = ({ theme, goals, setGoals, records, activeBrok
     );
 };
 
-const SettingsPanel: React.FC<any> = ({ theme, brokerage, setBrokerages, onReset, trashCount, onRestore, onSave, isDarkMode, setIsDarkMode, addTransaction }) => {
+const SettingsPanel: React.FC<any> = ({ theme, brokerage, setBrokerages, onReset, trashCount, onRestore, onSave, isDarkMode, setIsDarkMode, addTransaction, selectedDateString, setSelectedDate }) => {
     const [newBrokerageName, setNewBrokerageName] = useState('');
     const [isSaving, setIsSaving] = useState(false);
     const [transAmount, setTransAmount] = useState('');
     const [transType, setTransType] = useState<'deposit' | 'withdrawal'>('deposit');
+    const [isTransacting, setIsTransacting] = useState(false);
     
     const updateBrokerage = (field: keyof Brokerage, value: any) => {
         setBrokerages((prev: Brokerage[]) => prev.map((b) => b.id === brokerage.id ? { ...b, [field]: value } : b));
@@ -2496,7 +2201,7 @@ const SettingsPanel: React.FC<any> = ({ theme, brokerage, setBrokerages, onReset
     const handleManualSave = async () => {
         setIsSaving(true);
         try {
-            await onSave();
+            if (!await onSave()) return;
             toast.success("Configurações salvas com sucesso!");
         } catch (err) {
             toast.error("Erro ao salvar configurações.");
@@ -2505,15 +2210,20 @@ const SettingsPanel: React.FC<any> = ({ theme, brokerage, setBrokerages, onReset
         }
     };
 
-    const handleTransaction = () => {
-        const amount = parseFloat(transAmount) || 0;
-        if (amount <= 0) {
+    const handleTransaction = async () => {
+        const amount = Number(transAmount);
+        if (!Number.isFinite(amount) || amount <= 0) {
             toast.error("O valor da movimentação deve ser maior que zero.");
             return;
         }
-        addTransaction(transType, amount);
-        setTransAmount('');
-        toast.success(`${transType === 'deposit' ? 'Depósito' : 'Saque'} realizado com sucesso!`);
+        setIsTransacting(true);
+        try {
+            if (!await addTransaction(transType, amount)) return;
+            setTransAmount('');
+            toast.success(`${transType === 'deposit' ? 'Depósito' : 'Saque'} realizado com sucesso!`);
+        } finally {
+            setIsTransacting(false);
+        }
     };
 
     const addNewBrokerage = () => {
@@ -2580,12 +2290,12 @@ const SettingsPanel: React.FC<any> = ({ theme, brokerage, setBrokerages, onReset
                         </div>
                         <div className="space-y-1">
                             <label className="text-[10px] font-black text-slate-500 uppercase ml-1">Saldo Inicial</label>
-                            <input type="number" value={brokerage.initialBalance} onChange={e => updateBrokerage('initialBalance', parseFloat(e.target.value) || 0)} className={`w-full h-12 px-4 rounded-xl border focus:ring-2 focus:ring-[#6366f1]/50 outline-none font-bold text-sm ${theme.input}`} />
+                            <input type="number" value={brokerage.initialBalance} onChange={e => { const value = Number(e.target.value); if (Number.isFinite(value)) updateBrokerage('initialBalance', roundMoney(value)); }} className={`w-full h-12 px-4 rounded-xl border focus:ring-2 focus:ring-[#6366f1]/50 outline-none font-bold text-sm ${theme.input}`} />
                         </div>
                         <div className="space-y-1">
                             <label className="text-[10px] font-black text-slate-500 uppercase ml-1">Payout Padrão</label>
                             <div className="relative">
-                                <input type="number" value={brokerage.payoutPercentage} onChange={e => updateBrokerage('payoutPercentage', parseInt(e.target.value) || 0)} className={`w-full h-12 px-4 pr-10 rounded-xl border focus:ring-2 focus:ring-[#6366f1]/50 outline-none font-bold text-sm ${theme.input}`} />
+                                <input type="number" min={0} max={100} step="any" value={brokerage.payoutPercentage} onChange={e => { const value = Number(e.target.value); if (Number.isFinite(value) && value >= 0 && value <= 100) updateBrokerage('payoutPercentage', value); }} className={`w-full h-12 px-4 pr-10 rounded-xl border focus:ring-2 focus:ring-[#6366f1]/50 outline-none font-bold text-sm ${theme.input}`} />
                                 <span className="absolute right-4 top-1/2 -translate-y-1/2 opacity-30 font-black">%</span>
                             </div>
                         </div>
@@ -2669,6 +2379,13 @@ const SettingsPanel: React.FC<any> = ({ theme, brokerage, setBrokerages, onReset
                                 </button>
                             </div>
                             <div className="space-y-1">
+                                <label htmlFor="movement-date" className="text-[10px] font-black text-slate-500 uppercase ml-1 tracking-widest">Data da movimentação</label>
+                                <input id="movement-date" type="date" value={selectedDateString}
+                                    onChange={event => { if (event.target.value) setSelectedDate(new Date(event.target.value + 'T12:00:00')); }}
+                                    className={`w-full h-12 px-4 rounded-xl border outline-none font-black text-sm ${theme.input} border-white/10`}
+                                />
+                            </div>
+                            <div className="space-y-1">
                                 <label className="text-[10px] font-black text-slate-500 uppercase ml-1 tracking-widest">Valor ({brokerage.currency === 'USD' ? '$' : 'R$'})</label>
                                 <input 
                                     type="number" 
@@ -2682,6 +2399,7 @@ const SettingsPanel: React.FC<any> = ({ theme, brokerage, setBrokerages, onReset
                                 variant="primary" 
                                 className="w-full h-12 rounded-none" 
                                 onClick={handleTransaction}
+                                disabled={isTransacting}
                                 icon={ArrowPathIcon}
                             >
                                 Confirmar {transType === 'deposit' ? 'Depósito' : 'Saque'}
@@ -2747,309 +2465,57 @@ const SettingsPanel: React.FC<any> = ({ theme, brokerage, setBrokerages, onReset
     );
 };
 
-const ManagementSheetPanel: React.FC<any> = ({ theme, activeBrokerage, isDarkMode, records, selectedDate, setSelectedDate, isPrivacyMode }) => {
-    const currencySymbol = activeBrokerage?.currency === 'USD' ? '$' : 'R$';
-    const [selectedMonth, setSelectedMonth] = useState(() => getLocalMonthString(selectedDate));
-    const [viewMode, setViewMode] = useState<'daily' | 'monthly'>('daily');
-    
-    // Sync selectedMonth with selectedDate
-    useEffect(() => {
-        const dateMonth = getLocalMonthString(selectedDate);
-        if (dateMonth !== selectedMonth) {
-            setSelectedMonth(dateMonth);
-        }
-    }, [selectedDate]);
-
-    // Storage keys based on brokerage and month
-    const getStorageKey = (suffix: string) => `ms_${activeBrokerage?.id || 'default'}_${selectedMonth}_${suffix}`;
-
-    const [daysData, setDaysData] = useState<any[]>([]);
-    const [bank, setBank] = useState(1000);
-    const [stopPercent, setStopPercent] = useState(10);
-    const [exchangeRate, setExchangeRate] = useState(5.0);
-    const [sessionEntries, setSessionEntries] = useState<number[]>([0]);
-    const [deposits, setDeposits] = useState<any[]>(Array(10).fill({ date: '', value: 0 }));
-    const [withdrawals, setWithdrawals] = useState<any[]>(Array(10).fill({ date: '', value: 0 }));
-
-    // Track the last synced initial balance to detect changes even when component remounts
-    const lastSyncedKey = `ms_${activeBrokerage?.id || 'default'}_last_synced_bal`;
-
-    // Load data when brokerage or month changes
-    useEffect(() => {
-        const savedDays = localStorage.getItem(getStorageKey('days'));
-        const savedBank = localStorage.getItem(getStorageKey('bank'));
-        const savedStop = localStorage.getItem(getStorageKey('stop'));
-        const savedExchange = localStorage.getItem(getStorageKey('exchange'));
-        const savedCycle1 = localStorage.getItem(getStorageKey('cycle1'));
-        const savedDeposits = localStorage.getItem(getStorageKey('deposits'));
-        const savedWithdrawals = localStorage.getItem(getStorageKey('withdrawals'));
-
-        const [year, month] = selectedMonth.split('-').map(Number);
-        const daysInMonth = new Date(year, month, 0).getDate();
-        const today = new Date();
-        const currentMonthStr = getLocalMonthString(today);
-        const isCurrentMonth = selectedMonth === currentMonthStr;
-        const startDay = isCurrentMonth ? today.getDate() : 1;
-        const expectedDaysCount = daysInMonth - startDay + 1;
-
-        let initialDays = savedDays ? JSON.parse(savedDays) : Array.from({ length: daysInMonth }, (_, i) => ({
-            id: i + 1,
-            date: `${String(i + 1).padStart(2, '0')}/${String(month).padStart(2, '0')}`,
-            payout: activeBrokerage?.payoutPercentage || 80,
-            tradeCount: 0,
-            result: 0,
-            winCycle1: false,
-            lossCycle1: false
-        }));
-
-        // Filter to start from today if it's the current month
-        if (isCurrentMonth) {
-            initialDays = initialDays.filter((d: any) => d.id >= startDay);
-        }
-        
-        // Ensure we have the correct number of days if month changed or if it's current month
-        if (initialDays.length !== expectedDaysCount) {
-            const adjustedDays = Array.from({ length: expectedDaysCount }, (_, i) => {
-                const dayNum = startDay + i;
-                const existing = initialDays.find((d: any) => d.id === dayNum);
-                return existing || {
-                    id: dayNum,
-                    date: `${String(dayNum).padStart(2, '0')}/${String(month).padStart(2, '0')}`,
-                    payout: activeBrokerage?.payoutPercentage || 80,
-                    tradeCount: 0,
-                    result: 0,
-                    winCycle1: false,
-                    lossCycle1: false
-                };
-            });
-            setDaysData(adjustedDays);
-        } else {
-            setDaysData(initialDays);
-        }
-
-        const currentInitialBalance = activeBrokerage?.initialBalance || 1000;
-        const lastSyncedBal = localStorage.getItem(lastSyncedKey);
-
-        // Sync with brokerage initial balance if it changed in settings or if no bank is saved for this month
-        if (lastSyncedBal !== String(currentInitialBalance) || !savedBank) {
-            setBank(currentInitialBalance);
-            localStorage.setItem(getStorageKey('bank'), String(currentInitialBalance));
-            localStorage.setItem(lastSyncedKey, String(currentInitialBalance));
-        } else {
-            setBank(Number(savedBank));
-        }
-
-        setStopPercent(savedStop ? Number(savedStop) : 10);
-        setExchangeRate(savedExchange ? Number(savedExchange) : 5.0);
-        
-        if (savedCycle1) {
-            const parsed = JSON.parse(savedCycle1);
-            if (Array.isArray(parsed)) {
-                setSessionEntries(parsed);
-            } else {
-                setSessionEntries([parsed.e1 || 0, parsed.e2 || 0, parsed.s1 || 0, parsed.s2 || 0]);
-            }
-        } else {
-            setSessionEntries([0]);
-        }
-
-        setDeposits(savedDeposits ? JSON.parse(savedDeposits) : Array(10).fill({ date: '', value: 0 }));
-        setWithdrawals(savedWithdrawals ? JSON.parse(savedWithdrawals) : Array(10).fill({ date: '', value: 0 }));
-    }, [activeBrokerage?.id, activeBrokerage?.initialBalance, selectedMonth]);
-
-    const yesterdayBalance = useMemo(() => {
-        if (!records || !activeBrokerage) return activeBrokerage?.initialBalance || 0;
-        const todayStr = getLocalDateString();
-        const pastRecords = records.filter((r: any) => 
-            r.brokerageId === activeBrokerage.id && 
-            r.id < todayStr
-        );
-        const profit = pastRecords.reduce((sum: number, r: any) => {
-            if (r.recordType === 'day') return sum + r.netProfitUSD;
-            if (r.recordType === 'deposit') return sum + r.amountUSD;
-            if (r.recordType === 'withdrawal') return sum - r.amountUSD;
-            return sum;
-        }, 0);
-        return (activeBrokerage?.initialBalance || 0) + profit;
-    }, [records, activeBrokerage?.id, activeBrokerage?.initialBalance]);
-
-    const balanceBeforeSelectedDay = useMemo(() => {
-        if (!records || !activeBrokerage) return activeBrokerage?.initialBalance || 0;
-        const selectedDateStr = getLocalDateString(selectedDate);
-        const pastRecords = records.filter((r: any) => 
-            r.brokerageId === activeBrokerage.id && 
-            r.id < selectedDateStr
-        );
-        const profit = pastRecords.reduce((sum: number, r: any) => {
-            if (r.recordType === 'day') return sum + (r.netProfitUSD || 0);
-            if (r.recordType === 'deposit') return sum + (r.amountUSD || 0);
-            if (r.recordType === 'withdrawal') return sum - (r.amountUSD || 0);
-            return sum;
-        }, 0);
-        return (activeBrokerage?.initialBalance || 0) + profit;
-    }, [records, activeBrokerage?.id, activeBrokerage?.initialBalance, selectedDate]);
-
-    const balanceAtStartOfMonth = useMemo(() => {
-        if (!records || !activeBrokerage) return activeBrokerage?.initialBalance || 0;
-        const firstDayOfMonth = `${selectedMonth}-01`;
-        const pastRecords = records.filter((r: any) => 
-            r.brokerageId === activeBrokerage.id && 
-            r.id < firstDayOfMonth
-        );
-        const profit = pastRecords.reduce((sum: number, r: any) => {
-            if (r.recordType === 'day') return sum + (r.netProfitUSD || 0);
-            if (r.recordType === 'deposit') return sum + (r.amountUSD || 0);
-            if (r.recordType === 'withdrawal') return sum - (r.amountUSD || 0);
-            return sum;
-        }, 0);
-        return (activeBrokerage?.initialBalance || 0) + profit;
-    }, [records, activeBrokerage?.id, activeBrokerage?.initialBalance, selectedMonth]);
-
-    // Sync with App Records
-    useEffect(() => {
-        if (!records || !activeBrokerage) return;
-
-        const dateKey = getLocalDateString(selectedDate);
-        const dayRecord = records.find((r: any) => r.recordType === 'day' && r.id === dateKey && r.brokerageId === activeBrokerage.id);
-        
-        // If it's a new day (no trades yet), reset the bank to the balance before this day
-        if (!dayRecord) {
-            setBank(balanceBeforeSelectedDay);
-            setSessionEntries([0]);
-        }
-
-        const trades = dayRecord?.trades || [];
-        setSessionEntries(prev => {
-            const next = trades.map((t: any) => t.result === 'win' ? t.entryValue * (t.payoutPercentage / 100) : -t.entryValue);
-            if (next.length === 0) return [0];
-            if (next[next.length - 1] !== 0) return [...next, 0];
-            return next;
-        });
-
-        setDaysData(prev => prev.map(day => {
-            const [d, m] = day.date.split('/');
-            const [year, month] = selectedMonth.split('-');
-            const dateStr = `${year}-${m}-${d}`;
-            
-            const record = records.find((r: any) => r.recordType === 'day' && r.id === dateStr && r.brokerageId === activeBrokerage.id);
-            
-            if (record) {
-                const trades = record.trades || [];
-                const firstTrade = trades[0];
-                
-                return {
-                    ...day,
-                    tradeCount: trades.length,
-                    payout: firstTrade?.payoutPercentage || (dateStr === dateKey ? activeBrokerage.payoutPercentage : day.payout),
-                    result: record.netProfitUSD,
-                    winCycle1: trades.some((t: any) => t.result === 'win'),
-                    lossCycle1: trades.some((t: any) => t.result === 'loss'),
-                    hasSoros: trades.some((t: any) => t.isSoros),
-                };
-            }
-            
-            // If record not found, reset values for this day in the sheet to stay in sync with dashboard
-            return {
-                ...day,
-                tradeCount: 0,
-                result: 0,
-                winCycle1: false,
-                lossCycle1: false,
-                hasSoros: false,
-                payout: dateStr === dateKey ? activeBrokerage.payoutPercentage : day.payout
-            };
-        }));
-
-        // Sync deposits/withdrawals
-        const appDeposits = records.filter((r: any) => r.recordType === 'deposit' && r.brokerageId === activeBrokerage.id && r.date.startsWith(selectedMonth));
-        const appWithdrawals = records.filter((r: any) => r.recordType === 'withdrawal' && r.brokerageId === activeBrokerage.id && r.date.startsWith(selectedMonth));
-
-        setDeposits(prev => {
-            const newDeps = Array(10).fill({ date: '', value: 0 });
-            appDeposits.forEach((ad: any, idx: number) => {
-                if (idx < 10) newDeps[idx] = { date: ad.displayDate, value: ad.amountUSD };
-            });
-            return newDeps;
-        });
-
-        setWithdrawals(prev => {
-            const newWits = Array(10).fill({ date: '', value: 0 });
-            appWithdrawals.forEach((aw: any, idx: number) => {
-                if (idx < 10) newWits[idx] = { date: aw.displayDate, value: aw.amountUSD };
-            });
-            return newWits;
-        });
-
-    }, [records, activeBrokerage?.id, selectedMonth, selectedDate]);
-
-    // Save data
-    useEffect(() => {
-        if (daysData.length === 0) return;
-        localStorage.setItem(getStorageKey('days'), JSON.stringify(daysData));
-        localStorage.setItem(getStorageKey('bank'), bank.toString());
-        localStorage.setItem(getStorageKey('stop'), stopPercent.toString());
-        localStorage.setItem(getStorageKey('exchange'), exchangeRate.toString());
-        localStorage.setItem(getStorageKey('cycle1'), JSON.stringify(sessionEntries));
-        localStorage.setItem(getStorageKey('deposits'), JSON.stringify(deposits));
-        localStorage.setItem(getStorageKey('withdrawals'), JSON.stringify(withdrawals));
-    }, [daysData, bank, stopPercent, exchangeRate, sessionEntries, deposits, withdrawals]);
-
-    const updateDay = (id: number, field: string, value: any) => {
-        setDaysData((prev: any[]) => prev.map((d: any) => d.id === id ? { ...d, [field]: value } : d));
-    };
-
-    const monthRecords = useMemo(() => {
-        if (!records || !activeBrokerage) return [];
-        return records.filter((r: any) => 
-            r.recordType === 'day' && 
-            r.brokerageId === activeBrokerage.id && 
-            r.id.startsWith(selectedMonth)
-        );
-    }, [records, activeBrokerage?.id, selectedMonth]);
-
+const ManagementSheetPanel: React.FC<{
+    theme: ReturnType<typeof useThemeClasses>;
+    activeBrokerage: Brokerage;
+    records: AppRecord[];
+    selectedDate: Date;
+    setSelectedDate: (date: Date) => void;
+    isPrivacyMode: boolean;
+}> = ({ theme, activeBrokerage, records, selectedDate, setSelectedDate, isPrivacyMode }) => {
+    const currencySymbol = activeBrokerage.currency === 'USD' ? '$' : 'R$';
     const selectedDateKey = getLocalDateString(selectedDate);
-    const selectedDayNum = selectedDate.getDate();
+    const selectedMonth = selectedDateKey.slice(0, 7);
+    const [viewMode, setViewMode] = useState<'daily' | 'monthly'>('daily');
+    const [quote, setQuote] = useState<Awaited<ReturnType<typeof fetchUSDBRLRate>> | null>(null);
+    const [quoteError, setQuoteError] = useState(false);
 
-    const totalProfit = daysData.reduce((acc: number, d: any) => acc + (Number(d.result) || 0), 0);
-    const totalWins = monthRecords.reduce((acc: number, r: any) => acc + (r.winCount || 0), 0);
-    const totalLosses = monthRecords.reduce((acc: number, r: any) => acc + (r.lossCount || 0), 0);
+    useEffect(() => {
+        if (activeBrokerage.currency !== 'USD') return;
+        const controller = new AbortController();
+        setQuoteError(false);
+        fetchUSDBRLRate(controller.signal).then(setQuote).catch(() => {
+            if (!controller.signal.aborted) setQuoteError(true);
+        });
+        return () => controller.abort();
+    }, [activeBrokerage.currency]);
 
-    // Profit up to the selected day (inclusive)
-    const profitUntilSelectedDay = daysData
-        .filter((d: any) => d.id <= selectedDayNum)
-        .reduce((acc: number, d: any) => acc + (Number(d.result) || 0), 0);
+    const brokerageRecords = records.filter(record => record.brokerageId === activeBrokerage.id);
+    const monthRecords = brokerageRecords.filter(record => recordDate(record).startsWith(selectedMonth));
+    const periodRecords = viewMode === 'daily' ? monthRecords.filter(record => recordDate(record) === selectedDateKey) : monthRecords;
+    const trades = monthRecords.find((record): record is DailyRecord => record.recordType === 'day' && record.id === selectedDateKey)?.trades ?? [];
+    const movements = periodRecords.filter((record): record is TransactionRecord => record.recordType !== 'day').sort(compareRecords);
+    const [year, month] = selectedMonth.split('-').map(Number);
+    const daysInMonth = new Date(year, month, 0).getDate();
+    const daysData = Array.from({ length: daysInMonth }, (_, index) => {
+        const id = index + 1;
+        const day = String(id).padStart(2, '0');
+        const date = `${selectedMonth}-${day}`;
+        const record = monthRecords.find((record): record is DailyRecord => record.recordType === 'day' && record.id === date);
+        return { id, date, displayDate: `${day}/${selectedMonth.slice(5)}`, tradeCount: record?.trades.length ?? 0, result: record?.netProfitUSD ?? 0 };
+    });
 
-    const selectedDayRecords = monthRecords.filter((r: any) => r.id === selectedDateKey);
-    
-    const displayProfit = viewMode === 'daily' 
-        ? (daysData.find((d: any) => d.id === selectedDayNum)?.result || 0)
-        : totalProfit;
-
-    const displayWins = viewMode === 'daily'
-        ? selectedDayRecords.reduce((acc: number, r: any) => acc + (r.winCount || 0), 0)
-        : totalWins;
-
-    const displayLosses = viewMode === 'daily'
-        ? selectedDayRecords.reduce((acc: number, r: any) => acc + (r.lossCount || 0), 0)
-        : totalLosses;
-
-    const displayInitialBank = viewMode === 'daily' ? balanceBeforeSelectedDay : balanceAtStartOfMonth;
-    const displayCurrentBank = viewMode === 'daily' ? balanceBeforeSelectedDay + displayProfit : balanceAtStartOfMonth + totalProfit;
-
-    const sessionProfit = sessionEntries.reduce((acc: number, val: number) => acc + (Number(val) || 0), 0);
-
-    const totalDeposits = deposits.reduce((acc: number, d: any) => acc + (Number(d.value) || 0), 0);
-    const totalWithdrawals = withdrawals.reduce((acc: number, d: any) => acc + (Number(d.value) || 0), 0);
-
-    const months = useMemo(() => {
-        const result = [];
-        const now = new Date();
-        for (let i = 0; i < 12; i++) {
-            const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-            result.push(getLocalMonthString(d));
-        }
-        return result;
-    }, []);
+    const periodDays = periodRecords.filter((record): record is DailyRecord => record.recordType === 'day');
+    const displayProfit = periodDays.reduce((sum, record) => sum + record.netProfitUSD, 0);
+    const displayWins = periodDays.reduce((sum, record) => sum + record.winCount, 0);
+    const displayLosses = periodDays.reduce((sum, record) => sum + record.lossCount, 0);
+    const closingDate = viewMode === 'daily' ? selectedDateKey : daysData.at(-1)!.date;
+    const closingBalance = balanceThrough(brokerageRecords, activeBrokerage, closingDate);
+    const months = new Set([selectedMonth, ...brokerageRecords.map(record => recordDate(record).slice(0, 7))]);
+    const today = new Date();
+    for (let offset = 0; offset < 12; offset++) {
+        months.add(getLocalMonthString(new Date(today.getFullYear(), today.getMonth() - offset, 1)));
+    }
 
     return (
         <div className={`p-4 md:p-8 space-y-8 max-w-7xl mx-auto ${theme.text} text-[11px]`}>
@@ -3060,7 +2526,12 @@ const ManagementSheetPanel: React.FC<any> = ({ theme, activeBrokerage, isDarkMod
                     </div>
                     <div>
                         <h2 className={`text-2xl lg:text-3xl font-black tracking-tight ${theme.text}`}>Planilha de Gerenciamento</h2>
-                        <p className={`text-xs font-medium ${theme.textMuted}`}>{activeBrokerage?.name} • {selectedMonth}</p>
+                        <p className={`text-xs font-medium ${theme.textMuted}`}>{activeBrokerage.name} • {selectedMonth}</p>
+                        {!isPrivacyMode && <p className={`text-xs mt-1 ${theme.textMuted}`}>
+                            Saldo {viewMode === 'daily' ? 'do dia' : 'do mês'} {currencySymbol} {formatMoney(closingBalance)}
+                            {activeBrokerage.currency === 'USD' && quote && !quoteError && ` · ≈ R$ ${formatMoney(closingBalance * quote.rate)} (PTAX ${new Date(quote.date + 'T12:00:00').toLocaleDateString('pt-BR')}${quote.stale ? ', última disponível' : ''})`}
+                            {activeBrokerage.currency === 'USD' && quoteError && ' · PTAX indisponível'}
+                        </p>}
                     </div>
                 </div>
                 <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 w-full">
@@ -3070,7 +2541,7 @@ const ManagementSheetPanel: React.FC<any> = ({ theme, activeBrokerage, isDarkMod
                             <input 
                                 type="date" 
                                 value={getLocalDateString(selectedDate)} 
-                                onChange={(e) => setSelectedDate(new Date(e.target.value + 'T12:00:00'))}
+                                onChange={event => { if (event.target.value) setSelectedDate(new Date(event.target.value + 'T12:00:00')); }}
                                 className={`w-full px-4 py-2 rounded-xl font-bold text-xs outline-none focus:ring-2 focus:ring-[#6366f1]/50 ${theme.input}`}
                             />
                         </div>
@@ -3078,10 +2549,10 @@ const ManagementSheetPanel: React.FC<any> = ({ theme, activeBrokerage, isDarkMod
                             <label className="text-[10px] font-black uppercase text-slate-500 ml-1 mb-1 tracking-widest">Mês Referência</label>
                             <select 
                                 value={selectedMonth}
-                                onChange={(e) => setSelectedMonth(e.target.value)}
+                                onChange={event => setSelectedDate(new Date(event.target.value + '-01T12:00:00'))}
                                 className={`w-full px-4 py-2 rounded-xl font-bold text-xs outline-none focus:ring-2 focus:ring-[#6366f1]/50 ${theme.input}`}
                             >
-                                {months.map(m => (
+                                {[...months].sort().reverse().map(m => (
                                     <option key={m} value={m}>{m}</option>
                                 ))}
                             </select>
@@ -3147,24 +2618,20 @@ const ManagementSheetPanel: React.FC<any> = ({ theme, activeBrokerage, isDarkMod
                                         </tr>
                                     </thead>
                                     <tbody className="divide-y divide-white/5">
-                                        {daysData.map((d: any, idx: number) => {
-                                            const isSelected = getLocalDateString(selectedDate).endsWith(String(d.id).padStart(2, '0'));
+                                        {daysData.map(d => {
+                                            const isSelected = selectedDateKey === d.date;
                                             return (
                                                 <tr 
                                                     key={d.id} 
                                                     className={`group hover:bg-white/5 transition-colors cursor-pointer ${isSelected ? 'bg-[#6366f1]/10' : ''}`}
-                                                    onClick={() => {
-                                                        const [year, month] = selectedMonth.split('-');
-                                                        const newDate = new Date(Number(year), Number(month) - 1, d.id, 12, 0, 0);
-                                                        setSelectedDate(newDate);
-                                                    }}
+                                                    onClick={() => setSelectedDate(new Date(d.date + 'T12:00:00'))}
                                                 >
                                                     <td className="py-4">
                                                         <div className={`w-6 h-6 rounded-md flex items-center justify-center text-[10px] font-black ${isSelected ? 'bg-[#6366f1] text-white' : 'bg-white/5 text-slate-400'}`}>
                                                             {d.id}
                                                         </div>
                                                     </td>
-                                                    <td className="py-4 text-xs font-bold text-slate-400">{d.date}</td>
+                                                    <td className="py-4 text-xs font-bold text-slate-400">{d.displayDate}</td>
                                                     <td className="py-4 text-center text-xs font-black text-slate-300">{d.tradeCount || 0}</td>
                                                     <td className={`py-4 text-right text-sm font-black ${d.result > 0 ? 'text-[#22c55e]' : d.result < 0 ? 'text-[#ef4444]' : 'text-slate-500'}`}>
                                                         {d.result !== 0 ? (d.result > 0 ? '+' : '-') : ''}{currencySymbol} {formatMoney(Math.abs(d.result))}
@@ -3186,23 +2653,14 @@ const ManagementSheetPanel: React.FC<any> = ({ theme, activeBrokerage, isDarkMod
                                         </tr>
                                     </thead>
                                     <tbody className="divide-y divide-white/5">
-                                        {(() => {
-                                            const dateKey = getLocalDateString(selectedDate);
-                                            const dayRecord = records.find((r: any) => r.recordType === 'day' && r.id === dateKey && r.brokerageId === activeBrokerage.id);
-                                            const trades = dayRecord?.trades || [];
-                                            
-                                            if (trades.length === 0) {
-                                                return (
+                                        {trades.length === 0 ? (
                                                     <tr>
                                                         <td colSpan={5} className="py-20 text-center text-xs font-medium text-slate-500 italic">
                                                             Nenhuma operação registrada para este dia.
                                                         </td>
                                                     </tr>
-                                                );
-                                            }
-
-                                            return trades.map((t: any, idx: number) => {
-                                                const profit = t.result === 'win' ? (t.entryValue * (t.payoutPercentage / 100)) : -t.entryValue;
+                                                ) : trades.map((t, idx) => {
+                                                const profit = tradeProfit(t);
                                                 return (
                                                     <tr key={t.id || idx} className="group hover:bg-white/5 transition-colors">
                                                         <td className="py-4">
@@ -3230,12 +2688,36 @@ const ManagementSheetPanel: React.FC<any> = ({ theme, activeBrokerage, isDarkMod
                                                         </td>
                                                     </tr>
                                                 );
-                                            });
-                                        })()}
+                                            })}
                                     </tbody>
                                 </table>
                             )}
                         </div>
+                        {movements.length > 0 && (
+                            <div className="overflow-x-auto custom-scrollbar mt-6">
+                                <SectionTitle title="Movimentações" icon={ListBulletIcon} theme={theme} />
+                                <table className="w-full min-w-[340px]">
+                                    <thead>
+                                        <tr className="border-b border-white/5 text-[10px] uppercase text-slate-500">
+                                            <th className="text-left py-3">Data</th>
+                                            <th className="text-left py-3">Tipo</th>
+                                            <th className="text-right py-3">Valor</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-white/5">
+                                        {movements.map(record => (
+                                            <tr key={record.id} className="text-xs font-bold">
+                                                <td className="py-3 text-slate-400">{new Date(record.date + 'T12:00:00').toLocaleDateString('pt-BR')}</td>
+                                                <td className="py-3 text-slate-400">{record.recordType === 'deposit' ? 'Depósito' : 'Saque'}</td>
+                                                <td className={`py-3 text-right ${record.recordType === 'deposit' ? 'text-green-500' : 'text-red-500'}`}>
+                                                    {record.recordType === 'deposit' ? '+' : '-'}{currencySymbol} {formatMoney(record.amountUSD)}
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        )}
                     </GlassCard>
                 </div>
             </div>

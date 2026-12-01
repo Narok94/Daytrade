@@ -68,6 +68,7 @@ export interface AIAnalysisResult {
     volume: string;
     timeframe: string;
     entryTime: string;
+    entryAt: number;
     candleRemainingSeconds: number;
 }
 
