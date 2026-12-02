@@ -600,9 +600,9 @@ const App: React.FC<{ user: User; onLogout: () => void }> = ({ user, onLogout })
                 <header className={`flex-none flex flex-col border-b ${theme.border} ${theme.header} sticky top-0 z-50`}>
                     {/* Top Row */}
                     <div className="h-14 md:h-16 flex items-center justify-between px-4 md:px-8 border-b border-white/5">
-                        <div className="flex items-center gap-2 md:gap-6">
+                        <div className="flex min-w-0 flex-1 items-center gap-2 md:gap-6">
                             {/* Professionalized Logo */}
-                            <div className="flex items-center gap-3">
+                            <div className="flex shrink-0 items-center gap-3">
                                 <div className="relative group">
                                     <motion.div 
                                         animate={{ scale: [1, 1.2, 1], opacity: [0.2, 0.5, 0.2] }}
@@ -640,11 +640,12 @@ const App: React.FC<{ user: User; onLogout: () => void }> = ({ user, onLogout })
                             </div>
                             <SavingStatusIndicator status={savingStatus} />
                             
-                            <div className="flex items-center gap-1 md:gap-2 ml-1 md:ml-4">
+                            <div className="flex min-w-0 items-center gap-1 md:gap-2 ml-1 md:ml-4">
                                 <select 
+                                    aria-label="Corretora"
                                     value={activeBrokerageId || ''} 
                                     onChange={(e) => setActiveBrokerageId(e.target.value)}
-                                    className={`text-[8px] md:text-xs font-black uppercase tracking-widest bg-transparent border-none focus:ring-0 cursor-pointer truncate ${theme.text}`}
+                                    className={`min-w-0 max-w-full text-[8px] md:text-xs font-black uppercase tracking-widest bg-transparent border-none focus:ring-0 cursor-pointer truncate ${theme.text}`}
                                 >
                                     {brokerages.map(b => (
                                         <option key={b.id} value={b.id} className={isDarkMode ? 'bg-slate-900' : 'bg-white'}>{b.name}</option>
@@ -653,8 +654,8 @@ const App: React.FC<{ user: User; onLogout: () => void }> = ({ user, onLogout })
                             </div>
                         </div>
 
-                        <div className="flex items-center gap-2 md:gap-6">
-                            <div className="hidden sm:flex items-center gap-2 md:gap-4 overflow-x-auto no-scrollbar py-1">
+                        <div className="flex shrink-0 items-center gap-2 md:gap-6">
+                            <div className="hidden sm:flex max-w-[35vw] items-center gap-2 md:gap-4 overflow-x-auto no-scrollbar py-1">
                                 {brokerageBalances.map((b, i) => (
                                     <div key={i} className={`flex flex-col items-end px-2 md:px-3 py-0.5 md:py-1 rounded-lg md:rounded-xl border shrink-0 ${isDarkMode ? 'bg-slate-900/40 border-slate-800/50' : 'bg-zinc-200/50 border-zinc-300/50'}`}>
                                         <span className="text-[5px] md:text-[7px] font-black uppercase opacity-40 leading-none">{b.name}</span>
@@ -692,7 +693,7 @@ const App: React.FC<{ user: User; onLogout: () => void }> = ({ user, onLogout })
                     </div>
 
             {/* Navigation Row - Hidden on small mobile, visible on tablet/desktop */}
-                    <div className="hidden md:flex h-12 md:h-14 items-center justify-center px-4 md:px-8 overflow-x-auto no-scrollbar gap-1 md:gap-2">
+                    <div className="hidden md:flex h-12 md:h-14 items-center justify-center-safe px-4 md:px-8 overflow-x-auto no-scrollbar gap-1 md:gap-2">
                         {[
                             { id: 'dashboard', label: 'Dashboard', icon: LayoutGridIcon },
                             { id: 'ai-analysis', label: 'Análise IA', icon: CpuChipIcon },
@@ -785,7 +786,8 @@ const App: React.FC<{ user: User; onLogout: () => void }> = ({ user, onLogout })
                         { id: 'ai-analysis', icon: CpuChipIcon, label: 'IA' },
                         { id: 'compound', icon: ChartBarIcon, label: 'Juros' },
                         { id: 'management-sheet', icon: DocumentTextIcon, label: 'Gestão' },
-                        { id: 'goals', icon: TargetIcon, label: 'Metas' }
+                        { id: 'goals', icon: TargetIcon, label: 'Metas' },
+                        ...(user.isAdmin ? [{ id: 'admin', icon: UsersIcon, label: 'Admin' }] : [])
                     ].map((item) => {
                         const Icon = item.icon;
                         const isActive = activeTab === item.id;
