@@ -80,4 +80,6 @@ export interface User {
   isAdmin?: boolean;
   isPaused?: boolean;
   lastLoginAt?: string;
+  createdAt?: string;
+  legacyLocalId?: number | null;
 }

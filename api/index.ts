@@ -7,7 +7,7 @@ app.use((req, _res, next) => {
     // Routing may pass the destination URL instead of the original URL.
     if (req.path === '/api/index' || req.path === '/') {
         const route = req.query.daytradeRoute;
-        req.url = typeof route === 'string' && /^[a-z-]+$/.test(route) ? `/api/${route}` : '/api/unknown';
+        req.url = typeof route === 'string' && /^[a-z-]+(?:\/[a-z-]+)*$/.test(route) ? `/api/${route}` : '/api/unknown';
     }
     next();
 });

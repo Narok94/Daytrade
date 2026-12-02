@@ -1,7 +1,7 @@
 
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Brokerage, DailyRecord, TransactionRecord, AppRecord, Trade, User, Goal, AIAnalysisResult } from './types';
-import { JournalError, useJournal } from './hooks/useJournal';
+import { downloadLegacyBackup, JournalError, useJournal } from './hooks/useJournal';
 import { balanceThrough, compareRecords, recalibrateHistory, recordBalance, recordDate, roundMoney, tradeProfit } from './services/ledger';
 import { postAPI } from './services/clientAPI';
 import { fetchUSDBRLRate } from './services/currencyService';
@@ -420,7 +420,7 @@ const App: React.FC<{ user: User; onLogout: () => void }> = ({ user, onLogout })
     }, [isDarkMode, isPrivacyMode]);
 
     const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
-    const { journal, status: savingStatus, write, setBrokerages, setGoals, save: saveData, reset, restore } = useJournal(user.id);
+    const { journal, status: savingStatus, loadError, reload, write, setBrokerages, setGoals, save: saveData, reset, restore } = useJournal(user);
     const [activeBrokerageId, setActiveBrokerageId] = useState<string | null>(null);
     const [customEntryValue, setCustomEntryValue] = useState('');
     const [customPayout, setCustomPayout] = useState('');
@@ -436,9 +436,16 @@ const App: React.FC<{ user: User; onLogout: () => void }> = ({ user, onLogout })
 
     const theme = useThemeClasses(isDarkMode);
     if (!journal || !activeBrokerage) {
+        if (!loadError) return <div className={`h-screen flex items-center justify-center ${theme.bg}`} role="status" aria-label="Carregando histórico">
+            <div className="w-10 h-10 border-4 border-electric border-t-transparent rounded-full animate-spin" />
+        </div>;
         return <div className={`h-screen p-8 ${theme.bg} ${theme.text}`} role="alert">
-            <p>Não foi possível abrir o histórico local. Os dados originais foram preservados.</p>
-            <button className="mt-4 underline" onClick={onLogout}>Sair</button>
+            <p>{loadError}</p>
+            <div className="mt-4 flex flex-wrap gap-4">
+                <button className="underline" onClick={reload}>Tentar novamente</button>
+                {user.legacyLocalId && <button className="underline" onClick={() => downloadLegacyBackup(user.legacyLocalId!)}>Baixar backup local</button>}
+                <button className="underline" onClick={onLogout}>Sair</button>
+            </div>
         </div>;
     }
 
@@ -522,8 +529,8 @@ const App: React.FC<{ user: User; onLogout: () => void }> = ({ user, onLogout })
     });
 
     const handleReset = async () => {
-        if (confirm('Mover o histórico de operações e movimentações para a Lixeira local?') && await reset()) {
-            toast.success('Histórico movido para a Lixeira local.');
+        if (confirm('Mover o histórico de operações e movimentações para a Lixeira?') && await reset()) {
+            toast.success('Histórico movido para a Lixeira.');
         }
     };
 
@@ -752,7 +759,7 @@ const App: React.FC<{ user: User; onLogout: () => void }> = ({ user, onLogout })
                     {activeTab === 'soros' && <SorosCalculatorPanel theme={theme} activeBrokerage={activeBrokerage} />}
                     {activeTab === 'goals' && <GoalsPanel theme={theme} goals={goals} setGoals={setGoals} records={records} activeBrokerage={activeBrokerage} />}
                     {activeTab === 'management-sheet' && <ManagementSheetPanel theme={theme} activeBrokerage={activeBrokerage} records={records} selectedDate={selectedDate} setSelectedDate={setSelectedDate} isPrivacyMode={isPrivacyMode} />}
-                    {activeTab === 'admin' && user.isAdmin && <AdminPanel theme={theme} adminId={user.id} />}
+                    {activeTab === 'admin' && user.isAdmin && <AdminPanel theme={theme} />}
                 {activeTab === 'settings' && (
                     <SettingsPanel 
                         theme={theme} 
@@ -826,33 +833,36 @@ const SavingStatusIndicator: React.FC<{status: string}> = ({status}) => {
     return null;
 };
 
-const AdminPanel: React.FC<{ theme: any, adminId: number }> = ({ theme, adminId }) => {
+const AdminPanel: React.FC<{ theme: any }> = ({ theme }) => {
     const [users, setUsers] = useState<User[]>([]);
     const [isLoading, setIsLoading] = useState(true);
     const [resettingUserId, setResettingUserId] = useState<number | null>(null);
     const [newPassword, setNewPassword] = useState('');
     const [registrationKeyword, setRegistrationKeyword] = useState('');
+    const [registrationEnabled, setRegistrationEnabled] = useState(false);
     const [isUpdatingKeyword, setIsUpdatingKeyword] = useState(false);
     const [message, setMessage] = useState<{ text: string, type: 'success' | 'error' } | null>(null);
 
     const fetchSystemSettings = async () => {
         try {
-            const res = await fetch(`/api/admin/get-system-settings?adminId=${adminId}`);
+            const res = await fetch('/api/admin/get-system-settings');
             const data = await res.json();
-            if (data.registration_keyword) setRegistrationKeyword(data.registration_keyword);
-        } catch (error) {
-            console.error('Error fetching system settings:', error);
+            if (!res.ok) throw new Error(data.error);
+            setRegistrationEnabled(data.registrationEnabled === true);
+        } catch {
+            setMessage({ text: 'Não foi possível carregar as configurações do sistema.', type: 'error' });
         }
     };
 
     const fetchUsers = async () => {
         setIsLoading(true);
         try {
-            const res = await fetch(`/api/admin/get-users?adminId=${adminId}`);
+            const res = await fetch('/api/admin/get-users');
             const data = await res.json();
-            if (data.users) setUsers(data.users);
-        } catch (error) {
-            console.error('Error fetching users:', error);
+            if (!res.ok) throw new Error(data.error);
+            setUsers(data.users);
+        } catch {
+            setMessage({ text: 'Não foi possível carregar os usuários.', type: 'error' });
         } finally {
             setIsLoading(false);
         }
@@ -861,22 +871,20 @@ const AdminPanel: React.FC<{ theme: any, adminId: number }> = ({ theme, adminId 
     useEffect(() => {
         fetchUsers();
         fetchSystemSettings();
-    }, [adminId]);
+    }, []);
 
     const updateRegistrationKeyword = async () => {
-        if (!registrationKeyword) {
-            setMessage({ text: 'A palavra-chave não pode ser vazia', type: 'error' });
+        if (registrationKeyword.trim().length < 16) {
+            setMessage({ text: 'A palavra-chave deve ter pelo menos 16 caracteres.', type: 'error' });
             return;
         }
         setIsUpdatingKeyword(true);
         try {
-            const res = await fetch('/api/admin/update-system-settings', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ adminId, key: 'registration_keyword', value: registrationKeyword })
-            });
+            const res = await postAPI('admin/update-system-settings', { key: 'registration_keyword', value: registrationKeyword });
             const data = await res.json();
             if (res.ok) {
+                setRegistrationKeyword('');
+                setRegistrationEnabled(true);
                 setMessage({ text: 'Palavra-chave atualizada com sucesso', type: 'success' });
             } else {
                 setMessage({ text: data.error, type: 'error' });
@@ -890,14 +898,10 @@ const AdminPanel: React.FC<{ theme: any, adminId: number }> = ({ theme, adminId 
 
     const togglePause = async (targetUserId: number, currentPaused: boolean) => {
         try {
-            const res = await fetch('/api/admin/toggle-pause', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ adminId, targetUserId, isPaused: !currentPaused })
-            });
+            const res = await postAPI('admin/toggle-pause', { targetUserId, isPaused: !currentPaused });
             const data = await res.json();
             if (res.ok) {
-                setUsers(users.map(u => u.id === targetUserId ? { ...u, isPaused: !currentPaused } : u));
+                setUsers(previous => previous.map(u => u.id === targetUserId ? { ...u, isPaused: !currentPaused } : u));
                 setMessage({ text: data.message, type: 'success' });
             } else {
                 setMessage({ text: data.error, type: 'error' });
@@ -908,16 +912,12 @@ const AdminPanel: React.FC<{ theme: any, adminId: number }> = ({ theme, adminId 
     };
 
     const handleResetPassword = async (targetUserId: number) => {
-        if (!newPassword || newPassword.length < 4) {
-            setMessage({ text: 'Senha deve ter pelo menos 4 caracteres', type: 'error' });
+        if (newPassword.trim().length < 12) {
+            setMessage({ text: 'Senha deve ter pelo menos 12 caracteres', type: 'error' });
             return;
         }
         try {
-            const res = await fetch('/api/admin/reset-password', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ adminId, targetUserId, newPassword })
-            });
+            const res = await postAPI('admin/reset-password', { targetUserId, newPassword });
             const data = await res.json();
             if (res.ok) {
                 setMessage({ text: data.message, type: 'success' });
@@ -961,10 +961,11 @@ const AdminPanel: React.FC<{ theme: any, adminId: number }> = ({ theme, adminId 
                         <div className="space-y-2">
                             <label className="text-[10px] font-black uppercase tracking-widest text-slate-500 ml-1">Palavra-chave</label>
                             <input
-                                type="text"
+                                type="password"
+                                autoComplete="new-password"
                                 value={registrationKeyword}
                                 onChange={(e) => setRegistrationKeyword(e.target.value)}
-                                placeholder="Ex: CONVITE2024"
+                                placeholder={registrationEnabled ? 'Convite configurado' : 'Mínimo de 16 caracteres'}
                                 className={`w-full h-14 px-5 rounded-none border outline-none font-black text-xs uppercase transition-all ${theme.input} border-white/10 focus:border-electric`}
                             />
                         </div>
@@ -1021,7 +1022,7 @@ const AdminPanel: React.FC<{ theme: any, adminId: number }> = ({ theme, adminId 
                                             </span>
                                         </td>
                                         <td className="hidden lg:table-cell px-6 py-5 text-[10px] text-slate-500 font-black uppercase tracking-widest">
-                                            {new Date((u as any).createdAt || Date.now()).toLocaleDateString('pt-BR')}
+                                            {u.createdAt ? new Date(u.createdAt).toLocaleDateString('pt-BR') : '—'}
                                         </td>
                                         <td className="hidden xl:table-cell px-6 py-5 text-[10px] text-electric font-black uppercase tracking-widest">
                                             {u.lastLoginAt ? (
@@ -1037,6 +1038,7 @@ const AdminPanel: React.FC<{ theme: any, adminId: number }> = ({ theme, adminId 
                                             <div className="flex items-center justify-end gap-2 sm:opacity-0 group-hover:opacity-100 transition-opacity">
                                                 <button 
                                                     onClick={() => togglePause(u.id, !!u.isPaused)}
+                                                    disabled={u.isAdmin}
                                                     title={u.isPaused ? 'Despausar' : 'Pausar'}
                                                     className={`p-2 rounded-lg transition-all active:scale-90 ${u.isPaused ? 'bg-[#00ff88]/10 text-[#00ff88] hover:bg-[#00ff88]/20' : 'bg-[#ff4444]/10 text-[#ff4444] hover:bg-[#ff4444]/20'}`}
                                                 >
@@ -1078,7 +1080,7 @@ const AdminPanel: React.FC<{ theme: any, adminId: number }> = ({ theme, adminId 
                                     type="password" 
                                     value={newPassword}
                                     onChange={(e) => setNewPassword(e.target.value)}
-                                    placeholder="Mínimo 4 caracteres"
+                                    placeholder="Mínimo 12 caracteres"
                                     className={`w-full h-14 px-5 rounded-none border outline-none font-black text-xs uppercase transition-all ${theme.input} border-white/10 focus:border-electric`}
                                 />
                             </div>

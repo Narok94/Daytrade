@@ -23,6 +23,15 @@ const Auth: React.FC = () => {
         return () => controller.abort();
     }, []);
 
+    useEffect(() => {
+        const expired = () => {
+            setCurrentUser(null);
+            setAuthError('Sua sessão expirou. Entre novamente.');
+        };
+        window.addEventListener('daytrade:session-expired', expired);
+        return () => window.removeEventListener('daytrade:session-expired', expired);
+    }, []);
+
     const handleLogin = useCallback(async (username: string, password: string, rememberMe = false) => {
         setAuthError('');
         try {
@@ -37,9 +46,19 @@ const Auth: React.FC = () => {
         }
     }, []);
 
-    const handleRegister = useCallback(async () => {
-        setAuthError('Registro desativado. Use a conta configurada no servidor.');
-    }, []);
+    const handleRegister = useCallback(async (username: string, password: string, keyword: string) => {
+        try {
+            const response = await postAPI('register', { username, password, keyword });
+            if (!response.ok) {
+                const data = await response.json();
+                throw new Error(data.error);
+            }
+            return await handleLogin(username, password);
+        } catch (error) {
+            setAuthError(error instanceof Error && error.message ? error.message : 'Não foi possível criar a conta.');
+            return false;
+        }
+    }, [handleLogin]);
 
     const handleLogout = useCallback(async () => {
         try {

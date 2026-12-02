@@ -4,7 +4,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 
 interface LoginProps {
     onLogin: (username: string, password: string, rememberMe: boolean) => Promise<boolean>;
-    onRegister: (username: string, password: string, keyword: string) => Promise<void>;
+    onRegister: (username: string, password: string, keyword: string) => Promise<boolean>;
     error: string;
     setError: (error: string) => void;
 }
@@ -117,8 +117,7 @@ const Login: React.FC<LoginProps> = ({ onLogin, onRegister, error, setError }) =
         setIsLoading(true);
         try {
             if (isRegistering) {
-                await onRegister(username, password, keyword);
-                setIsRegistering(false);
+                if (await onRegister(username, password, keyword)) setIsRegistering(false);
             } else {
                 await onLogin(username, password, rememberMe);
             }

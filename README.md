@@ -13,7 +13,24 @@ npm ci
 cp .env.example .env
 ```
 
-Preencha `DAYTRADE_ADMIN_PASSWORD` com uma senha de pelo menos 12 caracteres para a conta `admin`. Gere um valor aleatório para `DAYTRADE_SESSION_SECRET` com `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`. Adicione `GEMINI_API_KEY` para usar a análise de imagens. Se uma chave foi distribuída em uma build anterior, revogue-a e configure a nova no servidor.
+Use uma branch isolada do Neon para preparar e validar o esquema. Configure `DATABASE_URL_UNPOOLED` com a conexão direta dessa branch. Preencha `DAYTRADE_BOOTSTRAP_USERNAME` e `DAYTRADE_BOOTSTRAP_PASSWORD` com o nome e a senha de pelo menos 12 caracteres do administrador inicial. Para vincular o histórico da conta local legada, defina `DAYTRADE_BOOTSTRAP_LEGACY_ID=1` durante a criação desse administrador.
+
+```sh
+npm run db:migrate
+npm run db:bootstrap
+```
+
+Crie um papel de login exclusivo via SQL (`CREATE ROLE daytrade_app LOGIN NOBYPASSRLS`) e defina sua senha usando `\password daytrade_app` no psql. O papel deve ficar sem privilégios de proprietário ou associação a papéis administrativos do Neon. Execute as permissões abaixo como proprietário do esquema, substituindo `daytrade_app` pelo nome do papel. Use esse papel e o endpoint com pool do Neon em `DAYTRADE_DATABASE_URL`. O diário recusa conexões que contornem as políticas por usuário.
+
+```sql
+GRANT USAGE ON SCHEMA daytrade TO daytrade_app;
+GRANT USAGE ON ALL SEQUENCES IN SCHEMA daytrade TO daytrade_app;
+GRANT SELECT, INSERT, UPDATE ON daytrade.users, daytrade.settings, daytrade.auth_limits, daytrade.journals TO daytrade_app;
+GRANT SELECT, INSERT, DELETE ON daytrade.sessions TO daytrade_app;
+GRANT SELECT, INSERT ON daytrade.legacy_backups TO daytrade_app;
+```
+
+Remova a senha de inicialização do ambiente após a criação. Use `GEMINI_API_KEY` no servidor para habilitar a análise. Revogue chaves distribuídas em builds antigas.
 
 ```sh
 npm run dev
@@ -23,9 +40,11 @@ Abra `http://localhost:3000`. O Express serve a API e integra o Vite no desenvol
 
 ## Dados e consumo
 
-- O diário permanece no armazenamento do navegador, separado por conta e origem. Para acessar o histórico existente, use a mesma origem e o mesmo perfil do navegador. A conta `admin` mantém o identificador antigo. O histórico legado e a lixeira são lidos automaticamente. Restaurar mescla os registros pelo identificador e recalcula os saldos.
+- O diário, as metas e a lixeira ficam no Neon, isolados pela conta autenticada. O primeiro acesso da conta vinculada, no perfil e na origem que guardam os dados antigos, importa o histórico automaticamente. O navegador mantém as chaves originais, e o banco guarda a cópia bruta em `daytrade.legacy_backups` na mesma transação da importação.
+- Reimportações idênticas reutilizam o resultado existente. A mesclagem de origens diferentes preserva os registros do servidor e acrescenta identificadores novos. Se a importação falhar, a tela permite baixar os dados locais brutos e tentar novamente. Backups no banco podem ser exportados com o papel de manutenção autorizado, definindo `daytrade.user_id` na transação para o usuário em recuperação.
 - A planilha usa os lançamentos do diário. O saldo inclui depósitos e saques na data selecionada e o resultado operacional usa apenas as operações. O lote registra a mesma entrada e payout em cada operação e respeita os limites diários da corretora.
-- A API exige sessão em cookie e recebe imagens JPEG de até 1 MB. Cada chamada ao Gemini, inclusive a tentativa de contingência, conta nos limites de 5 por minuto e 50 por dia. A autenticação limita tentativas a 30 por 15 minutos. Um único processo Express pode usar o contador em memória. Na Vercel e em instalações distribuídas, configure `UPSTASH_REDIS_REST_URL` e `UPSTASH_REDIS_REST_TOKEN` para compartilhar os contadores.
+- As senhas e os convites são protegidos com scrypt. Para habilitar o cadastro, defina um convite de pelo menos 16 caracteres no painel Admin. O logout, a pausa de conta e a redefinição de senha revogam as sessões correspondentes.
+- A análise exige sessão e aceita JPEG de até 1 MB. Cada chamada ao Gemini, incluindo a contingência, conta nos limites de 5 por minuto por usuário e 50 por dia para o aplicativo. Um processo Express local pode usar o contador em memória. Em instalações distribuídas, configure `UPSTASH_REDIS_REST_URL` e `UPSTASH_REDIS_REST_TOKEN`. A integração do Marketplace também pode fornecer `KV_REST_API_URL` e `KV_REST_API_TOKEN`.
 
 O deploy automático da branch `main` está desabilitado na configuração da Vercel.
 

@@ -1,7 +1,12 @@
 const localWindows = new Map<string, { count: number; expiresAt: number }>();
 
 export async function consumeLimit(name: string, limit: number, seconds: number): Promise<boolean> {
-    const { UPSTASH_REDIS_REST_URL: url, UPSTASH_REDIS_REST_TOKEN: token, VERCEL } = process.env;
+    const {
+        UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN, KV_REST_API_URL, KV_REST_API_TOKEN, VERCEL
+    } = process.env;
+    const explicit = UPSTASH_REDIS_REST_URL || UPSTASH_REDIS_REST_TOKEN;
+    const url = explicit ? UPSTASH_REDIS_REST_URL : KV_REST_API_URL;
+    const token = explicit ? UPSTASH_REDIS_REST_TOKEN : KV_REST_API_TOKEN;
     const key = `daytrade:${process.env.VERCEL_ENV ?? 'local'}:${name}`;
     if (url && token) {
         const script = `
